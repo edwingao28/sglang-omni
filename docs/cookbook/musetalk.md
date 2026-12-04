@@ -3,7 +3,7 @@
 [MuseTalk 1.5](https://github.com/TMElyralab/MuseTalk) animates a prepared portrait's mouth from speech audio. In SGLang-Omni it runs in process as the `speech_video` stage of a streaming cascade: the stage reads the agent's reply audio and publishes one JPEG per frame at 25 fps on the `jpeg_frame` port.
 
 ```text
-input:pcm16 -> vad -> asr -> dialog -> llm (Inkling-2-Mini) -> tts (Qwen3-TTS) -> speech_video (MuseTalk 1.5) -> jpeg_frame
+input:pcm16 -> turn_detection (Smart Turn) -> asr -> dialog -> llm (Inkling-2-Mini) -> tts (Qwen3-TTS) -> speech_video (MuseTalk 1.5) -> jpeg_frame
 ```
 
 MuseTalk is released under the MIT license. The BiSeNet face-parsing weights used to prepare an avatar were trained on CelebAMask-HQ and are for non-commercial research only.
@@ -27,6 +27,7 @@ hf download thinkingmachines/Inkling-2-Mini --revision b85c3cfa615fc413cc9af3379
 hf download Qwen/Qwen3-ASR-1.7B
 hf download Qwen/Qwen3-TTS-12Hz-1.7B-Base
 hf download Qwen/Qwen3-ForcedAligner-0.6B
+hf download pipecat-ai/smart-turn-v3 smart-turn-v3.2-gpu.onnx
 ```
 
 The profile's `aligner` node uses a forced-alignment worker on port 8010, which runs from a venv of its own:

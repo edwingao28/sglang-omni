@@ -111,7 +111,7 @@ def test_without_a_render_lead_a_reply_starts_one_chunk_ahead(tmp_path):
 def test_the_musetalk_profile_is_the_inkling_profile_with_a_speech_video_node_on_its_speech():
     musetalk = yaml.safe_load(MUSETALK_PROFILE.read_text())
     inkling = yaml.safe_load(INKLING_PROFILE.read_text())
-    assert musetalk.pop("stages").keys() == {SPEECH_VIDEO_STAGE}
+    del musetalk["stages"][SPEECH_VIDEO_STAGE]
     assert musetalk["session_nodes"].pop("speech_video") == SPEECH_VIDEO_NODE
     assert musetalk["session_publish"].pop("speech_video") == [JPEG_FRAME]
     assert musetalk.pop("model_path") == str(MUSETALK_PROFILE.parent.relative_to(ROOT))

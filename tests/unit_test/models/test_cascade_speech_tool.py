@@ -64,6 +64,9 @@ SPEECH_PROFILE = Path(
 INKLING_SPEECH_PROFILE = Path(
     "examples/streaming_cascade/profiles/qwen3-asr-inkling-2-mini-vivian-tts-tool/launch.yaml"
 )
+AVATAR_SPEECH_PROFILE = Path(
+    "examples/streaming_cascade/profiles/qwen3-asr-inkling-2-mini-vivian-tts-tool-musetalk/launch.yaml"
+)
 SPEECH = "One two.\nThree four. Five six."
 # Sentence ends at characters 8 and 20, with their audio ending at 1000 and 2000 ms.
 SPEECH_PROGRESS_POINTS = [(8, 1000.0), (20, 2000.0)]
@@ -931,6 +934,7 @@ def test_the_profile_speaks_only_through_the_tool():
     [
         pytest.param(SPEECH_PROFILE, id="qwen3_8_rollback"),
         pytest.param(INKLING_SPEECH_PROFILE, id="inkling_benchmark"),
+        pytest.param(AVATAR_SPEECH_PROFILE, id="inkling_musetalk_avatar"),
     ],
 )
 def test_profile_uses_fused_smart_turn_with_a_scoped_server_vad_fallback(
