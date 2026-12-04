@@ -26,6 +26,7 @@ type meetingDemoHost struct {
 	calls                 []string
 	pageUI                meetingsLocalUI
 	overlayUI             meetingOverlayLocalUI
+	askUI                 meetingAskDemoUI // meeting_ask_demo.go
 	historyUI             historyLocalUI
 	insightsClosed        bool // Home's Looking back, folded in the demo
 	historySettingsUI     historySettingsLocalUI
@@ -140,6 +141,10 @@ func (host *meetingDemoHost) selectMeetingFixture(delta int) {
 		host.pageUI.page = fixture.state.Page.Page
 	}
 	host.overlayUI = meetingOverlayLocalUI{}
+	host.askUI = meetingAskDemoUI{}
+	if ask := fixture.state.Ask; ask != nil {
+		host.askUI = meetingAskDemoUI{compact: ask.Compact, menu: ask.MenuOpen}
+	}
 	if fixture.state.Overlay != nil {
 		host.overlayUI.collapsed = fixture.state.Overlay.Collapsed
 	}
@@ -393,6 +398,7 @@ func (host *meetingDemoHost) setMeetingOverlayCollapsed(collapsed bool) {
 	host.overlayUI.collapsed = collapsed
 	host.record("setMeetingOverlayCollapsed %t", collapsed)
 }
+
 func (host *meetingDemoHost) requestMeetingDiscard() {
 	host.overlayUI.menu = meetingMenuNone
 	host.overlayUI.abandon = true
@@ -564,7 +570,7 @@ func (host *meetingDemoHost) askRequired() { host.record("askRequired") }
 func (host *meetingDemoHost) askPermission(which string, then func()) {
 	host.record("askPermission %s", which)
 }
-func (host *meetingDemoHost) recheckPermissions() { host.record("recheckPermissions") }
+func (host *meetingDemoHost) checkPermissionsAgain() { host.record("checkPermissionsAgain") }
 func (host *meetingDemoHost) onboardingOpenPrivacy(url string) {
 	host.record("onboardingOpenPrivacy %s", url)
 }
