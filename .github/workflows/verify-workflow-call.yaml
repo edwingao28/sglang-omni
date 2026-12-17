@@ -1,0 +1,9 @@
+name: Confirm selection of a reusable workflow
+on: workflow_call
+permissions:
+  contents: read
+jobs:
+  selected:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo "Reusable job selected on dispatch"

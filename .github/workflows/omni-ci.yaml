@@ -1,5 +1,5 @@
 name: Verify upstream CPU partitions
-run-name: Verify upstream CPU partitions at 96a3e17aad8c5abec5738d66bf86f0591868ee69
+run-name: Verify upstream CPU partitions at 871bc34808e5c29fdb257c0660f3a4b686bd492d
 on: workflow_dispatch
 permissions:
   contents: read
@@ -67,13 +67,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: sgl-project/sglang-omni
-          ref: 96a3e17aad8c5abec5738d66bf86f0591868ee69
+          ref: 871bc34808e5c29fdb257c0660f3a4b686bd492d
           persist-credentials: false
 
       - name: Verify checked-out commit SHA
         shell: bash
         env:
-          EXPECTED_SHA: 96a3e17aad8c5abec5738d66bf86f0591868ee69
+          EXPECTED_SHA: 871bc34808e5c29fdb257c0660f3a4b686bd492d
         run: test -n "${EXPECTED_SHA}" && test "$(git -c safe.directory="${PWD}" rev-parse HEAD)" = "${EXPECTED_SHA}"
 
       - uses: astral-sh/setup-uv@v6
@@ -155,3 +155,22 @@ jobs:
           path: |
             ${{ runner.temp }}/unit-test.xml
             ${{ runner.temp }}/omni-ci-retry/
+
+  prefetch-weights:
+    needs: preflight
+    if: (success() || (github.event_name == 'workflow_dispatch' && !cancelled())) && needs.preflight.result == 'success' && needs.preflight.outputs.approved == 'true' && needs.preflight.outputs.run_self_hosted == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo "Selected on dispatch"
+
+  setup:
+    needs: [preflight, prefetch-weights]
+    if: (success() || (github.event_name == 'workflow_dispatch' && !cancelled())) && needs.preflight.result == 'success' && needs.prefetch-weights.result == 'success' && needs.preflight.outputs.approved == 'true' && needs.preflight.outputs.run_self_hosted == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo "Selected on dispatch"
+
+  pr-test:
+    needs: [preflight, setup]
+    if: (success() || (github.event_name == 'workflow_dispatch' && !cancelled())) && needs.setup.result == 'success'
+    uses: ./.github/workflows/verify-workflow-call.yaml
