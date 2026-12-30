@@ -14,6 +14,8 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Literal
 
+import psutil
+
 from sglang_omni.config.schema import ServiceConfig
 from sglang_omni.utils import gpu_compat
 from sglang_omni.utils.gpu_memory import narrow_visible_devices
@@ -34,6 +36,26 @@ def is_serving(port: int) -> bool:
             return response.status == 200
     except (urllib.error.URLError, TimeoutError):
         return False
+
+
+def owns_service_port(process_id: int, port: int) -> bool:
+    """Only the launched service or a worker it spawned can satisfy strict readiness."""
+    launcher = psutil.Process(process_id)
+    for process in [launcher, *launcher.children(recursive=True)]:
+        try:
+            listeners = process.net_connections(kind="tcp4")
+        except psutil.NoSuchProcess:
+            continue
+        if any(
+            listener.status == psutil.CONN_LISTEN
+            and listener.laddr.port == port
+            and listener.laddr.ip in ("127.0.0.1", "0.0.0.0")
+            for listener in listeners
+        ):
+            return True
+        else:
+            pass
+    return False
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -269,7 +291,8 @@ class ServiceProcesses:
 
     async def start(self, service: ServiceConfig) -> None:
         service_start_seconds = time.monotonic()
-        if os.environ.get("SGLANG_OMNI_REQUIRE_FRESH_SERVICES") == "1":
+        require_fresh = os.environ.get("SGLANG_OMNI_REQUIRE_FRESH_SERVICES") == "1"
+        if require_fresh:
             # A listener can become healthy while the new child is still loading.
             try:
                 with socket.socket() as probe:
@@ -335,6 +358,14 @@ class ServiceProcesses:
                 )
             else:
                 await asyncio.sleep(POLL_INTERVAL_S)
+        if require_fresh and not await asyncio.to_thread(
+            owns_service_port, process.pid, service.port
+        ):
+            raise RuntimeError(
+                f"service {service.name!r} does not own the listener on :{service.port}"
+            )
+        else:
+            pass
         self.ready_processes.add(process)
         elapsed_seconds = time.monotonic() - service_start_seconds
         self.startup_timings[service.name] = ServiceStartupTiming(

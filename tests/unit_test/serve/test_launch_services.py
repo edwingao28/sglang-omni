@@ -401,6 +401,25 @@ async def test_a_warming_listener_cannot_pass_as_a_fresh_service(
 
 
 @pytest.mark.asyncio
+async def test_a_listener_started_after_the_port_probe_is_not_our_child(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    port = free_port()
+    monkeypatch.setenv("SGLANG_OMNI_REQUIRE_FRESH_SERVICES", "1")
+    loading = ServiceProcesses([fake_service("loading", port, delay_s=30)])
+    try:
+        async with asyncio.timeout(10), startup_task(loading) as startup:
+            while not loading.started:
+                await asyncio.sleep(0)
+            async with ServiceProcesses([fake_service("second", port)]):
+                with pytest.raises(RuntimeError, match="loading.*does not own"):
+                    await startup
+                assert is_serving(port)
+    finally:
+        await loading.stop()
+
+
+@pytest.mark.asyncio
 async def test_a_service_already_serving_is_reused_not_started() -> None:
     port = free_port()
     async with asyncio.timeout(15):
