@@ -953,8 +953,15 @@ class Dialog(StreamComponent):
         else:
             pass
         if turn == self.reply_turn and not self.waiting and not self.is_user_speaking:
-            self.client_result_turn = turn
-            self.should_follow_up = True
+            try:
+                result = json.loads(content)
+            except (ValueError, TypeError, RecursionError):
+                result = None
+            if not (isinstance(result, dict) and result.get("status") == "interrupted"):
+                self.client_result_turn = turn
+                self.should_follow_up = True
+            else:
+                self.should_follow_up = False
         else:
             pass
 

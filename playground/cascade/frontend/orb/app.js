@@ -265,7 +265,7 @@ function tick() {
   const pausedReply = callPaused && lastReply && !lastReply.stopped &&
     (session.responseOpen || lastReply.playedMs < lastReply.queuedMs);
   ui.interruptBtn.disabled = mutedResponse || !isOpen() ||
-    (!pausedReply && performance.now() - lastModelLoudAt > INTERRUPT_WINDOW_MS);
+    (!lookups?.hasPending && !pausedReply && performance.now() - lastModelLoudAt > INTERRUPT_WINDOW_MS);
   let label;
   let pill;
   if (isOpen() && sessionStart !== null) {
@@ -942,6 +942,7 @@ async function closeNow() {
 function interrupt() {
   mutedResponse = true;
   mutedQuietMs = 0;
+  lookups?.stopPending();
   const replyId = session?.lastReplyId;
   if (timeline.enabled && replyId) timeline.mark("response.cancel_requested", replyId);
   session?.cancelReply();

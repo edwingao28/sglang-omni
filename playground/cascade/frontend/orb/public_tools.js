@@ -50,6 +50,16 @@ export class LookupSession {
     this.response = null;
   }
 
+  get hasPending() {
+    return this.pending.size > 0;
+  }
+
+  stopPending() {
+    if (!this.hasPending) return;
+    this.interruptPending();
+    this.show({ status: "interrupted", say: "Lookup interrupted." });
+  }
+
   send(callId, output) {
     if (this.session?.state !== "ready") return;
     this.session.send("conversation.item.create", {

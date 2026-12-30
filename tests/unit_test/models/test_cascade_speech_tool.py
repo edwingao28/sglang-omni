@@ -156,6 +156,30 @@ async def test_client_lookup_uses_current_final_question_and_ignores_stale_resul
 
 
 @pytest.mark.asyncio
+async def test_stopped_client_lookup_does_not_prompt_a_spoken_follow_up():
+    dialog = speech_dialog(client_tool_names=("public_lookup",))
+    outputs = await drain(
+        dialog,
+        [
+            transcript_chunk("Weather in Seattle?", True),
+            tool_call_chunk(
+                [ToolCall(id="model-id", name="public_lookup", arguments={})], 1
+            ),
+            control_chunk(TURN_DONE, turn=1),
+        ],
+    )
+    [call] = [output for output in outputs if control_type(output) == CLIENT_CALL]
+    result = control_chunk(
+        CLIENT_RESULT,
+        call_id=call.payload["call_id"],
+        output=json.dumps({"status": "interrupted", "summary": "Lookup interrupted."}),
+    )
+    assert prompts(await drain(dialog, [result])) == []
+    next_turn = await drain(dialog, [transcript_chunk("New question", True)])
+    assert len(prompts(next_turn)) == 1
+
+
+@pytest.mark.asyncio
 async def test_a_call_is_answered_when_its_speech_ends_and_the_model_is_not_prompted_again():
     dialog = speech_dialog()
     outputs = await drain(dialog, [transcript_chunk("question", True), speech_call()])
