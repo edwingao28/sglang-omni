@@ -18,7 +18,11 @@ from pydantic import JsonValue
 
 from benchmarks.duplex.fdb.common import REPO_ROOT, load_settings
 from benchmarks.duplex.fdb.engines import ENGINES
-from benchmarks.duplex.fdb.servers import model_server, model_server_command
+from benchmarks.duplex.fdb.servers import (
+    launch_config_override,
+    model_server,
+    model_server_command,
+)
 from benchmarks.duplex.fdb.setup_assets import setup_aligner_venv, setup_inkling_venv
 from benchmarks.duplex.fdx.contrast_sets import NEGATIVES, ScoreRecord
 from benchmarks.duplex.fdx.items import Item, load_items
@@ -73,6 +77,8 @@ def run_cascade_fdx_ci(
     """Start the existing Cascade deployment and write a calibration report."""
     if playback not in {"legacy", "priority", "tentative"}:
         raise ValueError(f"unknown Cascade playback mode: {playback}")
+    elif launch_config_override() is not None:
+        raise ValueError("Unset FDB_LAUNCH_CONFIG to use the pinned Cascade profile")
     elif not re.fullmatch(r"[a-zA-Z0-9-]+", run_name):
         raise ValueError(f"invalid Cascade FDX run name: {run_name}")
     elif not 1 <= concurrency <= ENGINES["cascade"].max_sessions:
@@ -119,7 +125,12 @@ def run_cascade_fdx_ci(
     dataset_receipt.write_text(json.dumps(dataset, indent=2) + "\n")
 
     with patch.dict(
-        os.environ, {"FDB_WORK": str(fdx_work.parent / "fdb"), "ENGINE": "cascade"}
+        os.environ,
+        {
+            "FDB_WORK": str(fdx_work.parent / "fdb"),
+            "ENGINE": "cascade",
+            "SGLANG_OMNI_REQUIRE_FRESH_SERVICES": "1",
+        },
     ):
         settings = load_settings("fdx-cascade")
         if settings.model_revision != settings.engine.model_revision:

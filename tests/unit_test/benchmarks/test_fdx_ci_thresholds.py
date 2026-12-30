@@ -142,6 +142,17 @@ def test_cascade_round_must_be_fresh(tmp_path: Path) -> None:
             run_cascade_fdx_ci(tmp_path, "priority", "previous", 8)
 
 
+def test_cascade_rejects_a_launch_config_outside_the_receipt(tmp_path: Path) -> None:
+    with (
+        patch.dict("os.environ", FDB_LAUNCH_CONFIG=str(tmp_path / "other.yaml")),
+        patch(
+            "tests.utils.fdx_cascade_ci.snapshot_download", side_effect=AssertionError
+        ),
+        pytest.raises(ValueError, match="FDB_LAUNCH_CONFIG"),
+    ):
+        run_cascade_fdx_ci(tmp_path, "priority", "wrong-config", 8)
+
+
 def test_cascade_offline_reads_only_the_staged_snapshot(tmp_path: Path) -> None:
     """A pinned revision can still trigger a Hub listing on an offline runner."""
     with (

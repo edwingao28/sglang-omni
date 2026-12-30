@@ -269,6 +269,12 @@ class ServiceProcesses:
     async def start(self, service: ServiceConfig) -> None:
         service_start_seconds = time.monotonic()
         if await asyncio.to_thread(is_serving, service.port):
+            if os.environ.get("SGLANG_OMNI_REQUIRE_FRESH_SERVICES") == "1":
+                raise RuntimeError(
+                    f"Cannot start {service.name!r} because a service is already serving on :{service.port}"
+                )
+            else:
+                pass
             elapsed_seconds = time.monotonic() - service_start_seconds
             self.startup_timings[service.name] = ServiceStartupTiming(
                 name=service.name,

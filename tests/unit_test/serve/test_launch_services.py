@@ -377,6 +377,11 @@ async def test_a_reused_service_is_not_held_to_the_callers_devices(
             [reused], service_startup_policy=policy
         ) as services:
             assert services.started == []
+        monkeypatch.setenv("SGLANG_OMNI_REQUIRE_FRESH_SERVICES", "1")
+        with pytest.raises(RuntimeError, match=f"already serving on :{port}"):
+            async with ServiceProcesses([reused], service_startup_policy=policy):
+                pytest.fail("calibration reused an unrelated service")
+        assert is_serving(port)
 
 
 @pytest.mark.asyncio
