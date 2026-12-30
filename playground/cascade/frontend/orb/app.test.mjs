@@ -8,6 +8,7 @@ import { initInterruptFade } from "./interrupt_fade.js";
 import { ReplyMediaGate } from "./reply_media_gate.js";
 import { currentCaptionWord, DuplexSession, drawsPluginFormat, registerPluginRenderer } from "./session.js";
 import { MotionView, PLAYOUT_DELAY_MS, SMPLH_FLAME_MOTION, smplhFlameMotionRenderer } from "./smplh_flame_motion.js";
+import { LookupSession } from "./public_tools.js";
 import { CascadeTimeline } from "./timeline.js";
 import { JPEG_FRAME, VideoFrameView, jpegFrameRenderer } from "./video_frame.js";
 
@@ -43,6 +44,7 @@ function createApp(sessionOptions, capabilities = null, pageConfig = {}, search 
     VideoFrameView,
     jpegFrameRenderer,
     MotionView,
+    LookupSession,
     PLAYOUT_DELAY_MS,
     SMPLH_FLAME_MOTION,
     smplhFlameMotionRenderer,
@@ -146,6 +148,36 @@ function createApp(sessionOptions, capabilities = null, pageConfig = {}, search 
     settled: () => vm.runInContext("eventChain", context),
   };
 }
+
+test("Stop stays available during a public lookup and drops its late result", async () => {
+  const app = createApp();
+  app.run(`
+    const sent = [];
+    const shown = [];
+    let finishLookup;
+    const pendingLookup = new Promise((resolve) => { finishLookup = resolve; });
+    socket = { readyState: WebSocket.OPEN };
+    session = new DuplexSession({ transport: (event) => sent.push(event), now: () => 0 });
+    session.state = "ready";
+    session.granted = { interaction: "turn_based" };
+    lookups = new LookupSession(session, () => pendingLookup, (answer) => shown.push(answer));
+    lookups.handle({ type: "response.created", response: { id: "lookup-reply" } });
+    lookups.handle({ type: "response.function_call_arguments.done", response_id: "lookup-reply",
+      call_id: "lookup-call", name: "public_lookup", arguments: "{}",
+      sglang: { user_text: "Weather in Seattle?" } });
+    lookups.handle({ type: "response.done", response: { id: "lookup-reply" } });
+    tick();
+  `);
+  assert.equal(app.run("ui.interruptBtn.disabled"), false);
+  app.run("interrupt()");
+  app.run('finishLookup({ status: "ok", say: "Late forecast" })');
+  await Promise.resolve();
+  assert.equal(app.run('shown.some((answer) => answer.say === "Late forecast")'), false);
+  assert.equal(
+    app.run('sent.filter((event) => event.type === "conversation.item.create").map((event) => JSON.parse(event.item.output).status).join(",")'),
+    "interrupted",
+  );
+});
 
 test("the playback comparison sets the worklet reserve without changing the default", async () => {
   for (const [query, milliseconds] of [["", 300], ["100", 100], ["200", 200], ["300", 300], ["-1", 300], ["abc", 300]]) {
