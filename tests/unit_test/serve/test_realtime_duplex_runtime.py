@@ -27,6 +27,7 @@ from sglang_omni.profiler.duplex_events import SessionUnitReadyObservation
 from sglang_omni.profiler.event_recorder import get_recorder
 from sglang_omni.proto.streams import (
     AUDIO,
+    HISTORY_TURN_REJECTED,
     INTERRUPT,
     PCM_F32,
     RESUME_OUTPUT,
@@ -34,6 +35,7 @@ from sglang_omni.proto.streams import (
     TEXT,
     TEXT_DELTA,
     TURN_DONE,
+    TURN_EMPTY,
     TURN_INTERRUPTED,
     TURN_STARTED,
     YIELD_OUTPUT,
@@ -711,6 +713,28 @@ async def receive_until(
                 return envelopes
             else:
                 pass
+
+
+@pytest.mark.asyncio
+async def test_qwen_context_rejection_keeps_the_session_open_for_retry() -> None:
+    client = FakeSessionClient()
+    bridge = SessionBridge(client, PORTS)
+    runtime = SessionRuntime(
+        "m", capabilities_of(PORTS), lambda: bridge, RuntimeLimits()
+    )
+    async with running_runtime(runtime):
+        await runtime.update({"output_modalities": ["audio"]}, "open")
+        client.control(HISTORY_TURN_REJECTED, turn=3, reason="too long")
+        client.control(TURN_EMPTY, turn=3)
+        await bridge.process(Unit(0, 0, bytes(UNIT_BYTES), UNIT_BYTES // 2))
+        assert runtime.state == "OPEN"
+        events = [
+            envelope.event for envelope, _ in runtime.output_buffer.queued_envelopes
+        ]
+        assert events[-3] == Failure("context_limit", "too long", is_fatal=False)
+        assert events[-1] == ResponseFinished(
+            "resp_0", "item_0", "", False, "completed", "empty_turn"
+        )
 
 
 def ready_observation(

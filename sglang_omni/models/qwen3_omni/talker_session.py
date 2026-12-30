@@ -24,7 +24,12 @@ from sglang_omni.models.qwen3_omni.request_builders import (
 from sglang_omni.pipeline.stage.stream_queue import StreamItem
 from sglang_omni.proto.request import StagePayload
 from sglang_omni.proto.session import SessionIdentity, TimedChunk
-from sglang_omni.proto.streams import REPLY_TRUNCATED, TEXT, TEXT_DELTA
+from sglang_omni.proto.streams import (
+    HISTORY_TURN_REJECTED,
+    REPLY_TRUNCATED,
+    TEXT,
+    TEXT_DELTA,
+)
 from sglang_omni.scheduling.message import OutgoingMessage
 from sglang_omni.scheduling.sglang_backend.ar_session import (
     ARSessionAdapter,
@@ -134,7 +139,7 @@ class QwenTalkerSessionAdapter(ARSessionAdapter):
         for item in payload.prefetched_chunks:
             self.relay_text(payload.request_id, reply, item)
         if is_truncated:
-            self.relay_truncation(payload.request_id)
+            self.relay_reply_status(payload.request_id, {REPLY_TRUNCATED: True})
         else:
             pass
         return request_data
@@ -147,7 +152,13 @@ class QwenTalkerSessionAdapter(ARSessionAdapter):
     ) -> StagePayload:
         reply = ReplyText(chunk=chunk)
         for item in payload.prefetched_chunks:
-            self.relay_text(payload.request_id, reply, item)
+            reason = (item.metadata or {}).get(HISTORY_TURN_REJECTED)
+            if isinstance(reason, str):
+                self.relay_reply_status(
+                    payload.request_id, {HISTORY_TURN_REJECTED: reason}
+                )
+            else:
+                self.relay_text(payload.request_id, reply, item)
         return code2wav_payload(payload)
 
     def take_thinker_truncation(self, payload: StagePayload) -> bool:
@@ -184,7 +195,7 @@ class QwenTalkerSessionAdapter(ARSessionAdapter):
     ) -> None:
         request_id = request_data.stage_payload.request_id
         if is_thinker_truncation(item):
-            self.relay_truncation(request_id)
+            self.relay_reply_status(request_id, {REPLY_TRUNCATED: True})
             return
         else:
             pass
@@ -239,13 +250,13 @@ class QwenTalkerSessionAdapter(ARSessionAdapter):
         request_id = request_data.stage_payload.request_id
         self.replies.pop(request_id, None)
         if request_data.finish_reason == FINISH_LENGTH_KIND:
-            self.relay_truncation(request_id)
+            self.relay_reply_status(request_id, {REPLY_TRUNCATED: True})
         else:
             pass
         return request_data.stage_payload
 
-    def relay_truncation(self, request_id: str) -> None:
-        """Flag a reply that stopped at the talker's or the thinker's token budget, ahead of the talker's result, so code2wav ends its turn as truncated."""
+    def relay_reply_status(self, request_id: str, status: dict[str, object]) -> None:
+        """Let the audio owner report a rejected or truncated turn in stream order."""
         assert self.outbox is not None
         self.outbox.put(
             OutgoingMessage(
@@ -253,6 +264,6 @@ class QwenTalkerSessionAdapter(ARSessionAdapter):
                 type="stream",
                 data=torch.empty(0, dtype=torch.long),
                 target=CODE2WAV_STAGE,
-                metadata={"modality": TEXT, "stream": True, REPLY_TRUNCATED: True},
+                metadata={"modality": TEXT, "stream": True, **status},
             )
         )

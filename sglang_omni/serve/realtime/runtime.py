@@ -284,7 +284,17 @@ class SessionRuntime:
         if self.state != "OPEN":
             return
         elif isinstance(event, TurnFailure):
-            self.fail(event.message, event.code)
+            if event.error_type == "invalid_request_error":
+                self.notify(
+                    Failure(
+                        event.code,
+                        event.message[:MAX_FAILURE_MESSAGE_CHARS],
+                        is_fatal=False,
+                    )
+                )
+                self.mark_activity()
+            else:
+                self.fail(event.message, event.code)
         else:
             producing_unit = unit or self.processing_unit.get()
             modalities = (

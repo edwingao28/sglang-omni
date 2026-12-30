@@ -9,27 +9,48 @@ import pytest
 import torch
 
 from sglang_omni.models.qwen3_omni import thinker_session
+from sglang_omni.models.qwen3_omni.components.code2wav_scheduler import (
+    Code2WavScheduler,
+)
+from sglang_omni.models.qwen3_omni.request_builders import project_talker_to_code2wav
 from sglang_omni.models.qwen3_omni.session_input import QwenInputHooks
+from sglang_omni.models.qwen3_omni.talker_scheduler import QwenTalkerScheduler
+from sglang_omni.models.qwen3_omni.talker_session import QwenTalkerSessionAdapter
 from sglang_omni.models.qwen3_omni.thinker_session import (
     CODEC_FRAME_MS,
     PREFILL_TEXT_ROWS,
     TRUNCATE_FORMAT,
     QwenThinkerSessionAdapter,
 )
+from sglang_omni.pipeline.stage.stream_queue import StreamItem
 from sglang_omni.proto.request import OmniRequest, StagePayload
-from sglang_omni.proto.session import SessionIdentity, TimedChunk
+from sglang_omni.proto.session import (
+    SESSION_METADATA_KEY,
+    SessionIdentity,
+    SessionOperation,
+    TimedChunk,
+)
 from sglang_omni.proto.streams import (
     COMMIT,
     CONTROL,
+    HISTORY_TURN_REJECTED,
     INTERRUPT,
     PCM16,
     REPLY_DELIVERED,
     REPLY_TRUNCATED,
     TRUNCATE,
+    TURN_EMPTY,
     TURN_STARTED,
+    control_type,
 )
+from sglang_omni.scheduling.message import IncomingMessage
+from sglang_omni.scheduling.omni_scheduler import OmniScheduler
 from sglang_omni.scheduling.session import SessionContext
-from tests.unit_test.fixtures.qwen_fakes import make_dialog
+from sglang_omni.scheduling.sglang_backend.ar_session import (
+    ARSessionBridge,
+    BridgeSession,
+)
+from tests.unit_test.fixtures.qwen_fakes import FakeCode2WavModel, make_dialog
 from tests.unit_test.fixtures.session_outputs import control_chunk
 
 IDENTITY = SessionIdentity("session")
@@ -468,6 +489,202 @@ def test_an_aborted_rebuild_keeps_the_history_for_the_next_unit(
         END,
         NEWLINE,
         8,
+    ]
+
+
+def test_context_fit_is_off_by_default(adapter: QwenThinkerSessionAdapter) -> None:
+    adapter.max_request_tokens = 12
+    first = adapter.build(IDENTITY, unit_chunk(1), payload(1, [5]))
+    finish(adapter, first, [50, END])
+    second = adapter.build(IDENTITY, unit_chunk(2), payload(2, [7]))
+    finish(adapter, second, [60, END])
+    assert not adapter.prepare_unit(
+        IDENTITY, unit_chunk(3), payload(3, [8])
+    ).reset_history
+    assert adapter.build(
+        IDENTITY, unit_chunk(3), payload(3, [8])
+    ).req.origin_input_ids == [NEWLINE, 8]
+
+
+def test_context_fit_reserves_reply_and_rejects_only_current_turn(
+    adapter: QwenThinkerSessionAdapter,
+) -> None:
+    adapter.fit_context = True
+    adapter.max_request_tokens = 14
+    first = adapter.build(IDENTITY, unit_chunk(1), payload(1, [5], audio_rows=[1.0]))
+    finish(adapter, first, [50, END])
+    saved_ids = list(adapter.states[IDENTITY].ids)
+    saved_media = adapter.states[IDENTITY].model_inputs["audio_embeds"].clone()
+    oversized = payload(2, [7, 8, 9, 10, 11, 12])
+    rejected = adapter.prepare_unit(IDENTITY, unit_chunk(2), oversized)
+    assert rejected.bypass_generation
+    assert adapter.states[IDENTITY].ids == saved_ids
+    assert torch.equal(
+        adapter.states[IDENTITY].model_inputs["audio_embeds"], saved_media
+    )
+    assert adapter.states[IDENTITY].last_turn == 1
+    shorter = payload(2, [7])
+    assert adapter.prepare_unit(IDENTITY, unit_chunk(2), shorter).reset_history
+    second = adapter.build(IDENTITY, unit_chunk(2), shorter)
+    assert second.req.origin_input_ids == SYSTEM_PREFIX + [7]
+    finish(adapter, second, [60, END])
+    assert adapter.states[IDENTITY].ids == SYSTEM_PREFIX + [7, 60, END]
+
+
+def test_oversized_speech_unit_routes_through_terminal_and_retry(
+    adapter: QwenThinkerSessionAdapter,
+) -> None:
+    adapter.fit_context = True
+    adapter.max_request_tokens = 14
+    first = adapter.build(IDENTITY, unit_chunk(1), payload(1, [5]))
+    finish(adapter, first, [50, END])
+    original_ids = list(adapter.states[IDENTITY].ids)
+    scheduler = Mock(spec=OmniScheduler)
+    scheduler.outbox = queue.Queue()
+    scheduler.aborted_request_ids = set()
+    scheduler.session_controller = Mock()
+    scheduler.tree_cache = Mock()
+    scheduler.session_controller.get.return_value = None
+    scheduler.session_controller.open.return_value = SimpleNamespace(success=True)
+    scheduler.tree_cache.session_records.return_value = {}
+    bridge = ARSessionBridge(scheduler, adapter)
+    bridge.sessions[IDENTITY.id] = BridgeSession(session_identity=IDENTITY)
+    scheduler.session_bridge = bridge
+    adapter.outbox = scheduler.outbox
+    operation = SessionOperation(
+        "append", IDENTITY, ("thinker", "talker_ar", "code2wav"), unit_chunk(2)
+    )
+    oversized = payload(2, [7, 8, 9, 10, 11, 12])
+    oversized.request.metadata[SESSION_METADATA_KEY] = operation.to_dict()
+    # Stage.forward_session_append admits each consumer before the producer finishes.
+    # Only the stream can carry a decision made after that admission.
+    talker_input = StagePayload(oversized.request_id, oversized.request, {})
+    model = FakeCode2WavModel(total_upsample=2)
+    vocoder = Code2WavScheduler(model, "cpu")
+    vocoder.handle_new_request_batch(
+        [
+            IncomingMessage(
+                oversized.request_id,
+                "new_request",
+                project_talker_to_code2wav(talker_input),
+            )
+        ]
+    )
+
+    assert OmniScheduler.route_session_input(scheduler, oversized) is False
+    report = scheduler.outbox.get_nowait()
+    assert (report.type, report.target) == ("stream", "talker_ar")
+    assert scheduler.outbox.get_nowait().type == "result"
+    assert not bridge.units_by_request_id
+    assert adapter.states[IDENTITY].ids == original_ids
+    scheduler.session_controller.close.assert_not_called()
+
+    talker = QwenTalkerScheduler.__new__(QwenTalkerScheduler)
+    talker.im_end_token_id = END
+    talker_adapter = QwenTalkerSessionAdapter.__new__(QwenTalkerSessionAdapter)
+    talker_adapter.outbox = queue.Queue()
+    talker.session_bridge = SimpleNamespace(adapter=talker_adapter)
+    talker_input.prefetched_stream_done = True
+    talker_input.prefetched_chunks = [
+        StreamItem(0, report.data, "thinker", report.metadata)
+    ]
+    unit = SimpleNamespace(session_identity=IDENTITY, chunk=unit_chunk(2))
+    assert talker.complete_without_generation(talker_input, unit) is not None
+    relayed = talker_adapter.outbox.get_nowait()
+    assert (relayed.type, relayed.target) == ("stream", "code2wav")
+    vocoder.handle_stream_chunk(
+        oversized.request_id, StreamItem(0, relayed.data, "talker_ar", relayed.metadata)
+    )
+    vocoder.handle_stream_done(oversized.request_id)
+    outputs = []
+    while not vocoder.outbox.empty():
+        outputs.append(vocoder.outbox.get_nowait())
+    assert [
+        control_type(TimedChunk.from_dict(message.data)) for message in outputs[:2]
+    ] == [HISTORY_TURN_REJECTED, TURN_EMPTY]
+    assert "shorten this turn" in outputs[0].data["payload"]["reason"]
+    assert outputs[-1].type == "result"
+    assert model.calls == []
+
+    shorter = payload(2, [7])
+    shorter.request_id = "retry"
+    shorter.request.metadata[SESSION_METADATA_KEY] = operation.to_dict()
+    assert OmniScheduler.route_session_input(scheduler, shorter) is True
+    next_request = adapter.build(IDENTITY, unit_chunk(2), shorter)
+    assert next_request.req.origin_input_ids == SYSTEM_PREFIX + [7]
+
+
+def test_dialog_truncate_control_reaches_thinker_before_next_prompt(
+    adapter: QwenThinkerSessionAdapter,
+) -> None:
+    first = adapter.build(IDENTITY, unit_chunk(1), payload(1, [5]))
+    finish(adapter, first, [51, 52, 53, 54, 55, END])
+    hooks, emitted, context = make_dialog(IDENTITY)
+    input_payload = StagePayload("input", OmniRequest(None), {})
+    hooks.append(control_chunk(TURN_STARTED, turn=1), input_payload, context)
+    hooks.append(
+        control_chunk(TRUNCATE, turn=1, t_ms=CODEC_FRAME_MS),
+        input_payload,
+        context,
+    )
+    event = emitted[-1]
+    assert event.format == TRUNCATE_FORMAT
+    scheduler = Mock(spec=OmniScheduler)
+    scheduler.outbox = queue.Queue()
+    scheduler.aborted_request_ids = set()
+    bridge = ARSessionBridge(scheduler, adapter)
+    bridge.sessions[IDENTITY.id] = BridgeSession(session_identity=IDENTITY)
+    scheduler.session_bridge = bridge
+    operation = SessionOperation("control", IDENTITY, ("thinker",), event)
+    control = StagePayload(
+        "cut",
+        OmniRequest(None, metadata={SESSION_METADATA_KEY: operation.to_dict()}),
+        {},
+    )
+    assert OmniScheduler.route_session_input(scheduler, control) is False
+    assert scheduler.outbox.get_nowait().data.data == {"controlled": True}
+    second_payload = payload(2, [7])
+    assert adapter.prepare_unit(IDENTITY, unit_chunk(2), second_payload).reset_history
+    second = adapter.build(IDENTITY, unit_chunk(2), second_payload)
+    assert second.req.origin_input_ids == SYSTEM_PREFIX + [
+        5,
+        51,
+        52,
+        53,
+        54,
+        END,
+        NEWLINE,
+        7,
+    ]
+
+
+def test_context_fit_keeps_an_interrupted_turn_after_dropping_older_history(
+    adapter: QwenThinkerSessionAdapter,
+) -> None:
+    adapter.fit_context = True
+    adapter.max_request_tokens = 18
+    first = adapter.build(IDENTITY, unit_chunk(1), payload(1, [5], audio_rows=[1.0]))
+    finish(adapter, first, [50, END])
+    adapter.build(IDENTITY, unit_chunk(2), payload(2, [7], audio_rows=[2.0]))
+    abort(adapter, [61, 62])
+    third_payload = payload(3, [8], audio_rows=[3.0])
+    assert adapter.prepare_unit(IDENTITY, unit_chunk(3), third_payload).reset_history
+    third = adapter.build(IDENTITY, unit_chunk(3), third_payload)
+    assert third.req.origin_input_ids == SYSTEM_PREFIX + [7, 61, 62, END, NEWLINE, 8]
+    request = SimpleNamespace(origin_input_ids=third.req.origin_input_ids)
+    third.req = request
+    adapter.bind_request(IDENTITY, third, SimpleNamespace())
+    assert request.omni_model_inputs["audio_embeds"].tolist() == [[2.0], [3.0]]
+    finish(adapter, third, [70, END])
+    assert adapter.states[IDENTITY].ids == SYSTEM_PREFIX + [
+        7,
+        61,
+        62,
+        END,
+        NEWLINE,
+        8,
+        70,
+        END,
     ]
 
 
