@@ -85,10 +85,11 @@ class PlaybackProcessor extends AudioWorkletProcessor {
     // An underrun is the queue running dry while a response is still open; the
     // gap after response.done (flush) is the model going quiet, not a stall.
     this.responseOpen = false;
+    this.paused = false;
+    this.networkPaused = false;
     this.underruns = 0;
     this.controlPlayback = false;
     this.activeResponseId = null;
-    this.paused = false;
     this.port.onmessage = ({ data }) => {
       if (data.type === "push" && data.samples) {
         if (this.controlPlayback && (!this.responseOpen || data.responseId !== this.activeResponseId)) return;
@@ -143,6 +144,9 @@ class PlaybackProcessor extends AudioWorkletProcessor {
           this.responseOpen = false;
           this.cancel(data.responseId);
         }
+      } else if ((data.type === "pause" || data.type === "resume") && data.responseId === undefined) {
+        this.networkPaused = data.type === "pause";
+        if (this.networkPaused) this.port.postMessage({ type: "playback.cursor", generation: this.generation, playedSamples: this.playedSamples, queuedSamples: this.queuedSamples });
       } else if (data.type === "pause" || data.type === "resume" || data.type === "stop") {
         let accepted = false;
         const ownsResponse = this.controlPlayback && this.activeResponseId !== null && data.responseId === this.activeResponseId;
@@ -159,6 +163,7 @@ class PlaybackProcessor extends AudioWorkletProcessor {
         this.controlPlayback = false;
         this.activeResponseId = null;
         this.paused = false;
+        this.networkPaused = false;
         this.target = this.initialSamples;
         this.sinceUnderrun = 0;
         this.underruns = 0;
@@ -388,6 +393,10 @@ class PlaybackProcessor extends AudioWorkletProcessor {
 
   process(_inputs, outputs) {
     const output = outputs[0][0];
+    if (this.networkPaused) {
+      output.fill(0);
+      return true;
+    }
     const held = this.controlPlayback && this.paused;
     if (!held) {
       if (!this.started && this.queuedSamples >= this.target) this.started = true;
@@ -435,6 +444,8 @@ class PlaybackProcessor extends AudioWorkletProcessor {
         playedMs: this.playedSamples / sampleRate * 1000,
         pushedMs: this.pushedSamples / sampleRate * 1000,
         buffering: held || !this.started,
+        playedSamples: this.playedSamples,
+        queuedSamples: this.queuedSamples,
         underruns: this.underruns,
         paused: held,
         outputRms: this.statusSamples ? Math.sqrt(this.statusEnergy / this.statusSamples) : 0,
