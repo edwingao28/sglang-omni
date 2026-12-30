@@ -203,6 +203,7 @@ async def test_next_input_is_accepted_while_one_unit_is_in_flight(
         request_id: str | None = None,
         is_returned_turn_end: bool = False,
         should_preempt: bool = False,
+        preempted_request_ids: tuple[str, ...] = (),
     ) -> str:
         if operation == "append" and chunk is not None:
             append_seqs.append(chunk.seq)
@@ -217,6 +218,7 @@ async def test_next_input_is_accepted_while_one_unit_is_in_flight(
             request_id=request_id,
             is_returned_turn_end=is_returned_turn_end,
             should_preempt=should_preempt,
+            preempted_request_ids=preempted_request_ids,
         )
 
     monkeypatch.setattr(coordinator, "submit_session_operation", hold_first_append)

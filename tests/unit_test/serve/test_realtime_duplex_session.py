@@ -811,7 +811,7 @@ def test_capabilities_endpoint_reports_deployment_grant() -> None:
     assert body["supports_tentative_barge_in"] is True
     assert "tentative_barge_in" not in body
     assert body["limits"]["max_output_bytes"] == 8192
-    assert "max_output_events" not in body["limits"]
+    assert body["limits"]["max_output_events"] == limits.max_output_events
 
 
 def test_realtime_admission_waits_until_server_is_up(

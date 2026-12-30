@@ -187,6 +187,7 @@ async def test_public_subset_shutdown_closes_owners_despite_full_admission(tmp_p
 @pytest.mark.asyncio(loop_scope="session")
 async def test_partial_open_releases_previously_opened_owner(linear_pair):
     coordinator, events, _ = linear_pair
+    coordinator.session_stage_capacities = {"source": 1, "sink": 1}
     with pytest.raises(RuntimeError, match="open failed"):
         await coordinator.open_session(
             OmniRequest(None, {"fail_open": "sink"}),
@@ -199,6 +200,7 @@ async def test_partial_open_releases_previously_opened_owner(linear_pair):
         OmniRequest(None), stages=["source", "sink"], session_id="reused"
     )
     await coordinator.close_session(reopened)
+    assert coordinator.session_owner_reservations == {}
 
 
 @pytest.mark.asyncio(loop_scope="session")
@@ -443,6 +445,10 @@ async def test_acknowledged_downstream_owner_is_not_quarantined(linear_triple) -
     unavailable = coordinator.session_unavailable_stages
     assert unavailable.issuperset({"source", "middle"})
     assert "sink" not in unavailable
+    assert coordinator.session_owner_reservations == {
+        "source": 1,
+        "middle": 1,
+    }
     with pytest.raises(ValueError, match="unavailable owner"):
         await coordinator.open_session(
             OmniRequest(None), stages=["source", "middle", "sink"]
@@ -460,6 +466,11 @@ async def test_healthy_replica_accepts_a_new_session_after_unconfirmed_close(
         events,
         _,
     ):
+        coordinator.session_stage_capacities = {
+            owner: 1
+            for stage in ("source", "sink")
+            for owner in coordinator.replica_topology.instances(stage)
+        }
         failed_ref = await coordinator.open_session(
             OmniRequest(None, {"fail_close_once": sink_owner}),
             stages=["source", "sink"],
@@ -481,5 +492,67 @@ async def test_healthy_replica_accepts_a_new_session_after_unconfirmed_close(
         output_chunk = await asyncio.wait_for(anext(outputs), 5)
         assert output_chunk.kind == "data"
         await outputs.aclose()
-        with pytest.raises(ValueError, match="unavailable owner"):
-            await coordinator.open_session(OmniRequest(None), stages=["source", "sink"])
+        another = await coordinator.open_session(
+            OmniRequest(None), stages=["source", "sink"]
+        )
+        assert coordinator.sessions[another.id].stages == (
+            replica_instance_name("source", 1),
+            replica_instance_name("sink", 1),
+        )
+        await coordinator.close_session(another)
+        assert coordinator.session_owner_reservations == {
+            source_owner: 1,
+            sink_owner: 1,
+        }
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_concurrent_opens_reserve_the_whole_route_before_stage_io(
+    linear_pair,
+) -> None:
+    coordinator, _, _ = linear_pair
+    coordinator.session_stage_capacities = {"source": 1, "sink": 1}
+    opening = asyncio.create_task(
+        coordinator.open_session(
+            OmniRequest(None, {"open_delay": 0.2}),
+            stages=["source", "sink"],
+            session_id="opening",
+        )
+    )
+    await wait_until(lambda: "opening" in coordinator.sessions)
+    with pytest.raises(QueueFullError):
+        await coordinator.open_session(
+            OmniRequest(None), stages=["source", "sink"], session_id="refused"
+        )
+    assert "refused" not in coordinator.sessions
+    assert coordinator.session_owner_reservations == {"source": 1, "sink": 1}
+    first = await opening
+    await coordinator.close_session(first)
+    assert coordinator.session_owner_reservations == {}
+
+
+@pytest.mark.asyncio
+async def test_full_replica_falls_back_to_a_free_replica(tmp_path) -> None:
+    async with pipeline(tmp_path, replicated=True, replicate_entry=True) as (
+        coordinator,
+        _,
+        _,
+    ):
+        coordinator.session_stage_capacities = {
+            owner: 1
+            for stage in ("source", "sink")
+            for owner in coordinator.replica_topology.instances(stage)
+        }
+        first = await coordinator.open_session(OmniRequest(None), session_id="first")
+        second = await coordinator.open_session(OmniRequest(None), session_id="second")
+        await coordinator.close_session(second)
+        third = await coordinator.open_session(OmniRequest(None), session_id="third")
+        assert coordinator.sessions[third.id].stages == (
+            replica_instance_name("source", 1),
+            replica_instance_name("sink", 1),
+        )
+        with pytest.raises(QueueFullError):
+            await coordinator.open_session(OmniRequest(None), session_id="full")
+        await coordinator.close_session(third)
+        await coordinator.close_session(first)
+        assert coordinator.session_owner_reservations == {}

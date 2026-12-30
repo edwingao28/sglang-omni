@@ -164,6 +164,7 @@ class Coordinator(SessionGraphRunner):
         tentative_barge_in_sources_resolver: (
             TentativeBargeInSourcesResolver | None
         ) = None,
+        session_stage_capacities: dict[str, int] | None = None,
     ) -> None:
         """Initialize coordinator.
 
@@ -176,6 +177,7 @@ class Coordinator(SessionGraphRunner):
             replica_topology: Logical stage to expanded instance mapping.
             logical_process_plan: Compiled Process topology; the coordinator
                 selects one replica per replicated Process from it.
+            session_stage_capacities: Per-owner open session limits declared by stage factories.
             max_in_flight: If set, reject new submits once this many requests
                 are already tracked. Intended as generation capacity
                 (max_running_requests + max_queued_requests).
@@ -223,6 +225,11 @@ class Coordinator(SessionGraphRunner):
             )
         else:
             self.binding_policy = self.session_binding_policy
+        self.session_stage_capacities = dict(session_stage_capacities or {})
+        if any(capacity < 1 for capacity in self.session_stage_capacities.values()):
+            raise ValueError("session stage capacities must be positive")
+        else:
+            pass
         if max_in_flight is None:
             self.max_in_flight = None
         else:

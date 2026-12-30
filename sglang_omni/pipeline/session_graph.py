@@ -725,9 +725,17 @@ class SessionGraphRunner(CoordinatorSessions):
         """Open the node sessions upstream first; a failed open closes the ones already open."""
         input_nodes = graph.input_nodes()
         nodes: dict[str, SessionIdentity] = {}
+        reserved_routes: dict[str, tuple[dict[str, int], tuple[str, ...]]] = {}
         try:
             for name in graph.order():
+                route = self.resolve_route_owners(
+                    list(graph.nodes[name].stages), f"{session_id}:{name}", True
+                )
+                self.reserve_session_owners(route[1])
+                reserved_routes[name] = route
+            for name in graph.order():
                 node = graph.nodes[name]
+                reserved_route = reserved_routes.pop(name)
                 nodes[name] = await self.open_route(
                     request,
                     stages=list(node.stages),
@@ -739,8 +747,11 @@ class SessionGraphRunner(CoordinatorSessions):
                     ),
                     session_id=f"{session_id}:{name}",
                     is_node=True,
+                    reserved_route=reserved_route,
                 )
         except BaseException:
+            for _, owners in reserved_routes.values():
+                self.release_session_owners(set(owners))
             for identity in reversed(list(nodes.values())):
                 await self.close_session(identity)
             raise
@@ -1645,6 +1656,32 @@ class SessionGraphRunner(CoordinatorSessions):
         for name, (turn, _) in tuple(graph.pending_terminals.items()):
             self.resolve_terminal_handoff(graph, name, turn, False)
         await self.stop_graph_tasks(graph, graph.forwarders)
+        # A client's interrupt may still be in a node's output route when
+        # closing stops that route. Preempt submitted appends at their owners
+        # before waiting for those owners to close.
+        for identity in graph.nodes.values():
+            node = self.sessions.get(identity.id)
+            if node is None or node.is_closing or not node.submitted_appends:
+                continue
+            else:
+                pass
+            try:
+                await self.control_session(
+                    identity,
+                    TimedChunk(
+                        CONTROL, 0, 0, 0, {"type": INTERRUPT}, format=SESSION_CONTROL
+                    ),
+                    should_preempt=True,
+                    is_ordered=False,
+                    preempted_request_ids=tuple(node.submitted_appends),
+                )
+            except Exception:
+                logger.warning(
+                    "could not preempt node %s while closing graph %s",
+                    identity.id,
+                    graph.session_identity.id,
+                    exc_info=True,
+                )
         unclosed: dict[str, Exception] = {}
         for name, identity in reversed(list(graph.nodes.items())):
             node = self.sessions.get(identity.id)

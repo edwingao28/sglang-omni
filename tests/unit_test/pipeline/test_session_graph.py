@@ -7,6 +7,7 @@ import asyncio
 import base64
 import hashlib
 import random
+import time
 from collections.abc import AsyncGenerator, AsyncIterator
 from dataclasses import replace
 from pathlib import Path
@@ -95,8 +96,11 @@ from sglang_omni.scheduling.session import (
     SessionHooks,
     SessionScheduler,
 )
+from sglang_omni.serve.realtime.session_bridge import SessionBridge
+from sglang_omni.serve.realtime.types import Unit
 from tests.unit_test.fixtures.cascade_fakes import build, drain
 from tests.unit_test.fixtures.pipeline_fakes import RecordingCoordinatorControlPlane
+from tests.unit_test.fixtures.session_client import PORTS
 from tests.unit_test.fixtures.session_outputs import control_chunk
 from tests.unit_test.fixtures.session_pipeline import (
     VAD_FACTORY,
@@ -392,6 +396,7 @@ async def test_camera_frames_reach_only_the_nodes_that_read_them(tmp_path):
 async def test_failed_node_open_closes_the_nodes_already_open(tmp_path):
     async with pipeline(tmp_path, names=NODES) as (coordinator, events, _):
         coordinator.session_graph = chain_graph()
+        coordinator.session_stage_capacities = {name: 1 for name in NODES}
         with pytest.raises(RuntimeError, match="open failed"):
             await coordinator.open_session(OmniRequest(None, {"fail_open": "right"}))
         await wait_until(lambda: not coordinator.sessions)
@@ -400,6 +405,7 @@ async def test_failed_node_open_closes_the_nodes_already_open(tmp_path):
         opened = [event[1] for event in log if event[0] == "open"]
         closed = [event[1] for event in log if event[0] == "close"]
         assert "left" not in opened or "left" in closed
+        assert coordinator.session_owner_reservations == {}
 
 
 @pytest.mark.asyncio
@@ -502,6 +508,51 @@ def hop_graph() -> SessionGraph:
         },
         publish={"left": ("session",)},
     )
+
+
+@pytest.mark.asyncio
+async def test_graph_reserves_every_node_before_opening_any_stage(tmp_path) -> None:
+    async with pipeline(tmp_path, names=["left", "right"]) as (coordinator, events, _):
+        coordinator.session_graph = hop_graph()
+        coordinator.session_stage_capacities = {"left": 1, "right": 1}
+        occupied = await coordinator.open_route(
+            OmniRequest(None),
+            stages=["right"],
+            limits=None,
+            session_id="occupied",
+            is_node=True,
+        )
+        event_log(events)
+        with pytest.raises(QueueFullError):
+            await coordinator.open_session(OmniRequest(None), session_id="refused")
+        assert not [
+            event for event in event_log(events) if event[:2] == ("open", "left")
+        ]
+        assert coordinator.session_owner_reservations == {"right": 1}
+        await coordinator.close_session(occupied)
+        accepted = await coordinator.open_session(
+            OmniRequest(None), session_id="accepted"
+        )
+        assert coordinator.session_owner_reservations == {"left": 1, "right": 1}
+        await coordinator.close_session(accepted)
+        assert coordinator.session_owner_reservations == {}
+
+
+@pytest.mark.asyncio
+async def test_graph_open_keeps_its_node_session_ids_reserved(tmp_path) -> None:
+    async with pipeline(tmp_path, names=["left", "right"]) as (coordinator, _, _):
+        coordinator.session_graph = hop_graph()
+        opening = asyncio.create_task(
+            coordinator.open_session(
+                OmniRequest(None, {"open_delay": 0.1}), session_id="same"
+            )
+        )
+        await wait_until(lambda: "same:left" in coordinator.sessions)
+        with pytest.raises(ValueError, match="already reserved"):
+            await coordinator.open_session(OmniRequest(None), session_id="same")
+        first = await opening
+        await coordinator.close_session(first)
+        assert coordinator.session_owner_reservations == {}
 
 
 @pytest.mark.asyncio
@@ -3316,6 +3367,64 @@ async def test_a_preempting_interrupt_drops_its_turn_at_every_owner_of_the_targe
         assert has_appended("sink", 2) and not has_appended("sink", 1)
         await outputs.aclose()
         await wait_until(lambda: not coordinator.sessions and not coordinator.graphs)
+
+
+@pytest.mark.parametrize("admission_full", [False, True])
+@pytest.mark.asyncio
+async def test_hangup_preempts_a_graph_append_before_releasing_its_slot(
+    tmp_path, admission_full
+):
+    """A close must not stop the relay before its interrupt reaches a held append."""
+    factory = f"{__name__}.create_preempt_stage"
+    async with pipeline(
+        tmp_path,
+        other_terminals=("front",),
+        factories={"source": factory, "sink": factory, "front": factory},
+    ) as (coordinator, events, _):
+        coordinator.session_graph = preempt_graph()
+        coordinator.session_stage_capacities = {
+            "front": 1,
+            "source": 1,
+            "sink": 1,
+        }
+        bridge = SessionBridge(
+            coordinator,
+            replace(PORTS, controls=frozenset({INTERRUPT})),
+            limits=SessionLimits(operation_timeout_s=2),
+        )
+        await bridge.open(
+            "hangup",
+            {"audio": {"input": {"format": {"type": "audio/pcm", "rate": 16000}}}},
+            lambda event, unit=None: None,
+        )
+        processing = asyncio.create_task(
+            bridge.process(Unit(0, 0, bytes(6400), 3200, False))
+        )
+        observed = []
+
+        def first_turn_reached_source():
+            observed.extend(event_log(events))
+            return any(
+                event[:2] == ("append", "source") and event[3] == 1
+                for event in observed
+            )
+
+        await wait_until(first_turn_reached_source)
+        if admission_full:
+            coordinator.max_in_flight = 0
+        else:
+            pass
+        started = time.monotonic()
+        await bridge.close()
+        assert time.monotonic() - started < 1.5
+        assert not coordinator.graphs and not coordinator.sessions
+        assert coordinator.session_owner_reservations == {}
+        await asyncio.gather(processing, return_exceptions=True)
+        coordinator.max_in_flight = None
+        reopened = await coordinator.open_session(
+            OmniRequest(None), session_id="after-hangup"
+        )
+        await coordinator.close_session(reopened)
 
 
 def fragment_runtime(
