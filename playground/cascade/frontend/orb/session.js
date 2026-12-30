@@ -298,14 +298,14 @@ export class DuplexSession {
   cancelReply(awaitingToolSpeech = false) {
     if (this.state !== "ready" || !this.turnBased) return;
     if (!this.responseOpen && !(awaitingToolSpeech && this.granted.supports_cancel)) return;
-    this.stopTranscript(this.responseId);
+    this.stopReplyText(this.responseId);
     this.send("response.cancel");
   }
 
   // Stop can overtake queued text. Let the player report its final position separately.
-  stopTranscript(responseId) {
+  stopReplyText(responseId) {
     const reply = this.reply(responseId);
-    if (reply) reply.transcriptStopped = true;
+    if (reply) reply.textStopped = true;
   }
 
   get turnBased() {
@@ -505,7 +505,7 @@ export class DuplexSession {
       case "response.created":
         this.responseOpen = true;
         this.responseId = (event.response && event.response.id) || null;
-        this.replies.set(this.responseId, { text: "", screen: "", itemId: null, progress: [], playedMs: 0, queuedMs: 0, captionEnd: 0, stopped: false, transcriptStopped: false, status: null, keptEnd: null });
+        this.replies.set(this.responseId, { text: "", screen: "", itemId: null, progress: [], playedMs: 0, queuedMs: 0, captionEnd: 0, stopped: false, textStopped: false, status: null, keptEnd: null });
         this.lastReplyId = this.responseId;
         this.screenReplyId = this.responseId;
         if (this.replies.size > MAX_REPLIES_KEPT) this.replies.delete(this.replies.keys().next().value);
@@ -521,13 +521,13 @@ export class DuplexSession {
         break;
       }
       case "sglang.output.stop":
-        if (this.turnBased) this.stopTranscript(event.response_id);
+        if (this.turnBased) this.stopReplyText(event.response_id);
         break;
       case "response.output_text.delta":
       case "response.output_audio_transcript.delta": {
         const reply = this.reply(event.response_id || this.responseId);
         // A reply can also be cut before playback while its lookup is still pending.
-        if (reply?.transcriptStopped || (reply?.stopped && reply.playedMs === 0)) break;
+        if (reply?.textStopped || (reply?.stopped && reply.playedMs === 0)) break;
         this.transcript += event.delta || "";
         if (reply) {
           reply.text += event.delta || "";
@@ -556,7 +556,7 @@ export class DuplexSession {
       }
       case "sglang.response.screen": {
         const reply = this.reply(event.response_id);
-        if (reply && !reply.stopped && !reply.screen && (reply.status === null || reply.status === "completed")) {
+        if (reply && !reply.textStopped && !reply.stopped && !reply.screen && (reply.status === null || reply.status === "completed")) {
           reply.screen = event.text;
           this.emit("progress", event.response_id);
         }
