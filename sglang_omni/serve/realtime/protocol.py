@@ -116,6 +116,8 @@ class ReleaseSlot(Protocol):
 class SharedRealtimeSession:
     def __init__(self, websocket: WebSocket, runtime: SessionRuntime) -> None:
         self.websocket = websocket
+        self.attached_websocket: WebSocket | None = websocket
+        self.connection_lock = asyncio.Lock()
         self.runtime = runtime
         self.session_id = runtime.session_id
         # Called before the terminal session.closed event is sent so an immediate
@@ -233,58 +235,63 @@ class SharedRealtimeSession:
                 return True
             else:
                 pass
-            event_id: str | None = None
-            try:
-                if message.get("bytes") is not None:
-                    raise ProtocolError(
-                        "invalid_request", "binary frames are unsupported"
-                    )
+            # Ownership covers malformed frames and error delivery as well as valid events.
+            async with self.connection_lock:
+                if websocket is not self.attached_websocket:
+                    return True
                 else:
                     pass
+                event_id: str | None = None
                 try:
-                    raw_event = json.loads(
-                        message.get("text", ""),
-                        parse_constant=reject_nonfinite_number,
+                    if message.get("bytes") is not None:
+                        raise ProtocolError(
+                            "invalid_request", "binary frames are unsupported"
+                        )
+                    else:
+                        pass
+                    try:
+                        raw_event = json.loads(
+                            message.get("text", ""),
+                            parse_constant=reject_nonfinite_number,
+                        )
+                    except (ValueError, TypeError) as exc:
+                        raise ProtocolError("invalid_request", "invalid JSON") from exc
+                    client_event_id = (
+                        raw_event.get("event_id")
+                        if isinstance(raw_event, dict)
+                        else None
                     )
-                except (ValueError, TypeError) as exc:
-                    raise ProtocolError("invalid_request", "invalid JSON") from exc
-                client_event_id = (
-                    raw_event.get("event_id") if isinstance(raw_event, dict) else None
-                )
-                if (
-                    isinstance(client_event_id, str)
-                    and 0 < len(client_event_id) <= MAX_EVENT_ID_LENGTH
-                ):
-                    event_id = client_event_id
-                else:
-                    pass
-                try:
-                    await self.dispatch_from(websocket, raw_event)
-                finally:
-                    del raw_event, client_event_id
-            except ProtocolError as exc:
-                try:
-                    self.runtime.notify(
-                        Failure(exc.code, str(exc), False, event_id, exc.param)
+                    if (
+                        isinstance(client_event_id, str)
+                        and 0 < len(client_event_id) <= MAX_EVENT_ID_LENGTH
+                    ):
+                        event_id = client_event_id
+                    else:
+                        pass
+                    try:
+                        await self.dispatch(raw_event)
+                    finally:
+                        del raw_event, client_event_id
+                except ProtocolError as exc:
+                    try:
+                        self.runtime.notify(
+                            Failure(exc.code, str(exc), False, event_id, exc.param)
+                        )
+                    except OutputBudgetError as budget_error:
+                        self.runtime.fail(
+                            str(budget_error), CLOSE_REASON_OUTPUT_BUDGET_EXHAUSTED
+                        )
+                        return False
+                except Exception as exc:
+                    code = failure_code(exc)
+                    logger.error(
+                        f"Realtime session {self.session_id} dispatch failed: {exc}",
+                        exc_info=code == CLOSE_REASON_INTERNAL,
                     )
-                except OutputBudgetError as budget_error:
-                    self.runtime.fail(
-                        str(budget_error), CLOSE_REASON_OUTPUT_BUDGET_EXHAUSTED
-                    )
+                    self.runtime.fail(str(exc), code, event_id=event_id)
                     return False
-            except Exception as exc:
-                code = failure_code(exc)
-                logger.error(
-                    f"Realtime session {self.session_id} dispatch failed: {exc}",
-                    exc_info=code == CLOSE_REASON_INTERNAL,
-                )
-                self.runtime.fail(str(exc), code, event_id=event_id)
-                return False
             del message
         return False
-
-    async def dispatch_from(self, websocket: WebSocket, raw_event: object) -> None:
-        await self.dispatch(raw_event)
 
     async def dispatch(self, raw_event: object) -> None:
         try:
@@ -377,9 +384,7 @@ class ResumableRealtimeSession(SharedRealtimeSession):
         super().__init__(websocket, runtime)
         self.deployment = deployment
         self.owner_digest = owner_digest
-        self.attached_websocket: WebSocket | None = websocket
         self.websocket: WebSocket | None = websocket
-        self.connection_lock = asyncio.Lock()
         self.delivery_lock = asyncio.Lock()
         self.connection_lost = asyncio.Event()
         self.sender_task: asyncio.Task[None] | None = None
@@ -556,66 +561,58 @@ class ResumableRealtimeSession(SharedRealtimeSession):
         else:
             pass
 
-    async def dispatch_from(self, websocket: WebSocket, raw_event: object) -> None:
-        async with self.connection_lock:
-            if websocket is not self.attached_websocket:
-                return
-            else:
-                pass
-            if isinstance(raw_event, dict) and raw_event.get("type") == "session.ack":
-                sequence = raw_event.get("server_seq")
-                if (
-                    type(sequence) is not int
-                    or sequence < 0
-                    or sequence > self.server_sequence
-                ):
-                    raise ProtocolError(
-                        "invalid_request", "invalid server event acknowledgement"
-                    )
-                else:
-                    pass
-                async with self.delivery_lock:
-                    while self.replay_log and self.replay_log[0][0] <= sequence:
-                        removed_sequence, _, _, size_bytes = self.replay_log.popleft()
-                        self.replay_bytes -= size_bytes
-                        self.first_replay_sequence = removed_sequence + 1
-                return
-            else:
-                pass
+    async def dispatch(self, raw_event: object) -> None:
+        if isinstance(raw_event, dict) and raw_event.get("type") == "session.ack":
+            sequence = raw_event.get("server_seq")
             if (
-                isinstance(raw_event, dict)
-                and raw_event.get("type") == "session.update"
-            ):
-                requested = raw_event.get("session")
-                if (
-                    not isinstance(requested, dict)
-                    or requested.get("tools")
-                    or requested.get("output_modalities") != ["audio"]
-                ):
-                    raise ProtocolError(
-                        "not_supported", "resume requires audio output without tools"
-                    )
-                else:
-                    pass
-                extension = requested.get("sglang") or {}
-                if not isinstance(extension, dict) or extension.get("avatar"):
-                    raise ProtocolError(
-                        "not_supported", "resume does not support avatar output"
-                    )
-                else:
-                    pass
-            else:
-                pass
-            if isinstance(raw_event, dict) and raw_event.get("type") in (
-                "sglang.input_image.append",
-                "conversation.item.create",
+                type(sequence) is not int
+                or sequence < 0
+                or sequence > self.server_sequence
             ):
                 raise ProtocolError(
-                    "not_supported", "resume supports audio only without tools"
+                    "invalid_request", "invalid server event acknowledgement"
                 )
             else:
                 pass
-            await super().dispatch(raw_event)
+            async with self.delivery_lock:
+                while self.replay_log and self.replay_log[0][0] <= sequence:
+                    removed_sequence, _, _, size_bytes = self.replay_log.popleft()
+                    self.replay_bytes -= size_bytes
+                    self.first_replay_sequence = removed_sequence + 1
+            return
+        else:
+            pass
+        if isinstance(raw_event, dict) and raw_event.get("type") == "session.update":
+            requested = raw_event.get("session")
+            if (
+                not isinstance(requested, dict)
+                or requested.get("tools")
+                or requested.get("output_modalities") != ["audio"]
+            ):
+                raise ProtocolError(
+                    "not_supported", "resume requires audio output without tools"
+                )
+            else:
+                pass
+            extension = requested.get("sglang") or {}
+            if not isinstance(extension, dict) or extension.get("avatar"):
+                raise ProtocolError(
+                    "not_supported", "resume does not support avatar output"
+                )
+            else:
+                pass
+        else:
+            pass
+        if isinstance(raw_event, dict) and raw_event.get("type") in (
+            "sglang.input_image.append",
+            "conversation.item.create",
+        ):
+            raise ProtocolError(
+                "not_supported", "resume supports audio only without tools"
+            )
+        else:
+            pass
+        await super().dispatch(raw_event)
 
     async def detach_if_current(self, websocket: WebSocket) -> bool:
         async with self.connection_lock:

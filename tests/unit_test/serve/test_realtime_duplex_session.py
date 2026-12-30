@@ -30,6 +30,7 @@ from sglang_omni.serve.realtime.output import (
     TextFinished,
     TurnFailure,
 )
+from sglang_omni.serve.realtime.protocol import ResumableRealtimeSession
 from sglang_omni.serve.realtime.schema import JsonObject, JsonValue
 from sglang_omni.serve.realtime.types import Capabilities, RuntimeLimits, Unit
 from tests.unit_test.fixtures.realtime_fakes import (
@@ -1089,6 +1090,23 @@ def test_resume_requires_opt_in_owner_and_audio_without_tools() -> None:
                 websocket, "sglang.input_image.append", image="AA==", sglang={"t_ms": 0}
             )
             assert websocket.receive_json()["error"]["code"] == "not_supported"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("frame", [{"text": "{"}, {"bytes": b"invalid"}])
+async def test_replaced_socket_errors_cannot_reach_the_current_call(frame) -> None:
+    old = Mock()
+    old.receive = AsyncMock(
+        side_effect=[
+            {"type": "websocket.receive", **frame},
+            {"type": "websocket.disconnect"},
+        ]
+    )
+    runtime = Mock(state="OPEN", session_id="call")
+    session = ResumableRealtimeSession(Mock(), runtime, b"owner", Mock())
+    assert await session.read(old)
+    runtime.notify.assert_not_called()
+    runtime.fail.assert_not_called()
 
 
 def test_old_connection_cannot_close_a_replacement() -> None:
