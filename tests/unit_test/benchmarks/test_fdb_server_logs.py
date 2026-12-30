@@ -10,6 +10,8 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
+from functools import partial
+from http.server import HTTPServer, SimpleHTTPRequestHandler
 from pathlib import Path
 
 import pytest
@@ -206,3 +208,44 @@ def test_running_server_hands_out_its_process_and_streams_only_its_own_log(
         server.ensure_alive("during the v1.5 Qwen judge")
     assert server.process.poll() is not None
     assert followed(caplog) == ["[judge-server] server is ready"]
+
+
+def test_fresh_server_rejects_health_from_another_process(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SGLANG_OMNI_REQUIRE_FRESH_SERVICES", "1")
+    monkeypatch.setattr(servers_module, "SERVER_READY_TIMEOUT_S", WAIT_TIMEOUT_S)
+    (tmp_path / "health").write_text("ready")
+    handler = partial(SimpleHTTPRequestHandler, directory=str(tmp_path))
+    with HTTPServer(("127.0.0.1", 0), handler, bind_and_activate=False) as other:
+        other.server_bind()
+        check = servers_module.ensure_port_free
+        thread = threading.Thread(target=other.serve_forever, daemon=True)
+
+        def bind_after_probe(port: int) -> None:
+            check(port)
+            other.server_activate()
+            thread.start()
+
+        monkeypatch.setattr(servers_module, "ensure_port_free", bind_after_probe)
+        try:
+            with pytest.raises(SystemExit, match="aligner.*does not own"):
+                with servers_module.running_server(
+                    "aligner",
+                    [sys.executable, "-c", "import time; time.sleep(30)"],
+                    "0",
+                    other.server_port,
+                    tmp_path / "aligner.log",
+                    "/health",
+                    "ready",
+                    {},
+                ):
+                    pytest.fail(
+                        "accepted a healthy listener while our child was loading"
+                    )
+        finally:
+            if thread.is_alive():
+                other.shutdown()
+                thread.join()
+            else:
+                pass

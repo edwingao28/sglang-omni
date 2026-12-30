@@ -29,6 +29,7 @@ from benchmarks.duplex.fdb.common import (
     log_tail,
     visible_devices,
 )
+from sglang_omni.utils.port_claim import owns_service_port
 
 SERVER_READY_TIMEOUT_S = 1800
 JUDGE_MEM_FRACTION_STATIC = "0.8"
@@ -266,6 +267,7 @@ def running_server(
     env: dict[str, str],
 ) -> Iterator[RunningServer]:
     """Serve on one GPU until the block exits, then stop the server's process group."""
+    require_fresh = os.environ.get("SGLANG_OMNI_REQUIRE_FRESH_SERVICES") == "1"
     ensure_port_free(port)
     log(f"== Starting the {name} on GPU {gpu} (log: {log_file})")
     # note (luojiaxuan): the follower reads from the first byte, so a log left
@@ -289,14 +291,21 @@ def running_server(
                 strip_proxy=True,
                 health_path=health_path,
                 health_body_contains=ready_text,
+                health_host="127.0.0.1" if require_fresh else "localhost",
             )
         except (RuntimeError, TimeoutError):
             raise SystemExit(
                 f"ERROR: the {name} did not become ready; "
                 f"last lines of {log_file}:\n{log_tail(log_file)}"
             ) from None
-        log(f"   ready after {time.monotonic() - started:.0f}s")
         try:
+            if require_fresh and not owns_service_port(process.pid, port):
+                raise SystemExit(
+                    f"ERROR: the {name} does not own the listener on :{port}"
+                )
+            else:
+                pass
+            log(f"   ready after {time.monotonic() - started:.0f}s")
             yield RunningServer(name, process, log_file)
         finally:
             log(f"== Stopping the {name}")

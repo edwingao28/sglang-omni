@@ -14,11 +14,10 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Literal
 
-import psutil
-
 from sglang_omni.config.schema import ServiceConfig
 from sglang_omni.utils import gpu_compat
 from sglang_omni.utils.gpu_memory import narrow_visible_devices
+from sglang_omni.utils.port_claim import owns_service_port
 
 logger = logging.getLogger(__name__)
 
@@ -36,26 +35,6 @@ def is_serving(port: int) -> bool:
             return response.status == 200
     except (urllib.error.URLError, TimeoutError):
         return False
-
-
-def owns_service_port(process_id: int, port: int) -> bool:
-    """Only the launched service or a worker it spawned can satisfy strict readiness."""
-    launcher = psutil.Process(process_id)
-    for process in [launcher, *launcher.children(recursive=True)]:
-        try:
-            listeners = process.net_connections(kind="tcp4")
-        except psutil.NoSuchProcess:
-            continue
-        if any(
-            listener.status == psutil.CONN_LISTEN
-            and listener.laddr.port == port
-            and listener.laddr.ip in ("127.0.0.1", "0.0.0.0")
-            for listener in listeners
-        ):
-            return True
-        else:
-            pass
-    return False
 
 
 @dataclass(frozen=True, kw_only=True)

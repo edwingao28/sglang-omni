@@ -152,12 +152,13 @@ def wait_healthy(
     *,
     health_path: str = "/health",
     health_body_contains: str | None = "healthy",
+    health_host: str = "localhost",
 ) -> None:
     """Wait for a server to report healthy, stopping it and raising on failure."""
     try:
         with disable_proxy():
             wait_for_service(
-                f"http://localhost:{port}",
+                f"http://{health_host}:{port}",
                 timeout=timeout,
                 server_process=proc,
                 server_log_file=log_file,
@@ -189,6 +190,7 @@ def start_server_from_cmd(
     strip_proxy: bool = False,
     health_path: str = "/health",
     health_body_contains: str | None = "healthy",
+    health_host: str = "localhost",
 ) -> subprocess.Popen:
     """Start a server from an arbitrary command and wait until healthy."""
     process_env = os.environ.copy()
@@ -253,6 +255,7 @@ def start_server_from_cmd(
         timeout=timeout,
         health_path=health_path,
         health_body_contains=health_body_contains,
+        health_host=health_host,
     )
     return proc
 
