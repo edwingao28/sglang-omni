@@ -387,6 +387,19 @@ function openGranted(interaction) {
   return { session, cancels: () => sent.filter((event) => event.type === "response.cancel").length };
 }
 
+test("a paused call holds queued audio and camera frames until it resumes", () => {
+  const { session, sent } = openSession();
+  session.setCallPaused(true);
+  assert.equal(session.pushInput(new Int16Array(session.packetSamples)), 0);
+  session.queuePacket(new Int16Array(session.packetSamples));
+  session.pump();
+  session.sendFrame({ base64: "frame", bytes: 5 }, 0);
+  assert.equal(sent.filter((event) => event.type === "input_audio_buffer.append").length, 0);
+  assert.equal(sent.filter((event) => event.type === "sglang.input_image.append").length, 0);
+  session.setCallPaused(false);
+  assert.equal(sent.filter((event) => event.type === "input_audio_buffer.append").length, 1);
+});
+
 test("a local interrupt cancels the open reply of a turn-based server only", () => {
   const { session, cancels } = openGranted("turn_based");
   session.cancelReply();

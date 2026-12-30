@@ -155,6 +155,7 @@ export class DuplexSession {
     this.sentSamples = 0;
     this.pending = new Int16Array(0);
     this.inputPaused = false;
+    this.callPaused = false;
     this.abandoned = new Set();
     this.units = [];
     this.unitAudio = new Map();
@@ -344,7 +345,7 @@ export class DuplexSession {
 
   // Microphone or file PCM16 at 16 kHz, any length; sent as 80 ms packets.
   pushInput(samples) {
-    if (this.state !== "ready") return 0;
+    if (this.state !== "ready" || this.callPaused) return 0;
     const merged = new Int16Array(this.pending.length + samples.length);
     merged.set(this.pending);
     merged.set(samples, this.pending.length);
@@ -363,13 +364,13 @@ export class DuplexSession {
   }
 
   maybeCaptureFrame() {
-    if (!this.image || !this.frameFeed || this.inputPaused || this.state !== "ready") return;
+    if (!this.image || !this.frameFeed || this.inputPaused || this.callPaused || this.state !== "ready") return;
     this.frameFeed.tick(this.inputClockMs, this.unitMs, (frame, tMs) => frame && this.sendFrame(frame, tMs), (error) => this.emit("warning", `camera frame: ${error.message}`));
   }
 
   sendFrame(frame, tMs) {
     const unit = Math.floor(tMs / this.unitMs);
-    if (this.state !== "ready" || this.inputClockMs >= (unit + 1) * this.unitMs) return;
+    if (this.state !== "ready" || this.callPaused || this.inputClockMs >= (unit + 1) * this.unitMs) return;
     const event = this.send("sglang.input_image.append", { image: frame.base64, sglang: { t_ms: tMs } }, (sent) => ({ ...sent, image: `<${frame.bytes} bytes>` }));
     this.framesInFlight.add(event.event_id);
   }
@@ -382,7 +383,7 @@ export class DuplexSession {
   }
 
   pump() {
-    if (this.inputPaused || this.state !== "ready") return;
+    if (this.inputPaused || this.callPaused || this.state !== "ready") return;
     for (const packet of this.packets) {
       if (packet.eventId !== null) continue;
       const event = this.send("input_audio_buffer.append", {
@@ -392,6 +393,11 @@ export class DuplexSession {
       packet.eventId = event.event_id;
       packet.sendMs = this.now();
     }
+  }
+
+  setCallPaused(paused, flush = true) {
+    this.callPaused = paused;
+    if (!paused && flush) this.pump();
   }
 
   endInput() {

@@ -43,7 +43,7 @@ const INTERRUPT_WINDOW_MS = 1500;
 const MODEL_HOLD_MS = 700;
 const MIC_HOLD_MS = 400;
 
-const ids = ["brandName", "statusPill", "statusText", "transcriptBtn", "traceBtn", "themeBtn", "warning", "selfView", "cameraPreview", "orb", "orbCanvas", "statusLine", "caption", "screen", "screenText", "screenCopy", "note", "startBtn", "dock", "cameraBtn", "cameraOn", "cameraOff", "muteBtn", "micOn", "micOff", "interruptBtn", "endBtn", "hint", "sheet", "sheetClose", "transcript", "settingsBtn", "settingsPanel", "settingsClose", "settingsForm", "settingsLocked", "presetRow", "setPreset", "setPrompt", "voiceRow", "setVoice", "voicePreview", "voiceInfo", "voiceFile", "voiceNameRow", "setVoiceName", "outputRow", "setOutput", "setMic", "turnRow", "setTurnType", "silenceRow", "setSilence", "eagernessRow", "setEagerness", "setThreshold", "thresholdHint", "setMinSpeech", "minSpeechHint", "advanced", "greedyRow", "setGreedy", "samplingFields", "sliceRow", "setSlices", "stackRow", "setStack", "stackHint", "settingsReset", "avatarView", "motionView", "timelineBtn", "timelinePanel", "timelineClose", "timelineRecord", "interruptFadeChars", "timelineReply", "timelineExport", "timelineStatus", "timelineSpans", "timelineSpanRows", "timelineEvents", "timelineEventRows"];
+const ids = ["brandName", "statusPill", "statusText", "transcriptBtn", "traceBtn", "themeBtn", "warning", "selfView", "cameraPreview", "orb", "orbCanvas", "statusLine", "caption", "screen", "screenText", "screenCopy", "note", "startBtn", "dock", "cameraBtn", "cameraOn", "cameraOff", "muteBtn", "micOn", "micOff", "pauseBtn", "interruptBtn", "endBtn", "hint", "sheet", "sheetClose", "transcript", "settingsBtn", "settingsPanel", "settingsClose", "settingsForm", "settingsLocked", "presetRow", "setPreset", "setPrompt", "voiceRow", "setVoice", "voicePreview", "voiceInfo", "voiceFile", "voiceNameRow", "setVoiceName", "outputRow", "setOutput", "setMic", "turnRow", "setTurnType", "silenceRow", "setSilence", "eagernessRow", "setEagerness", "setThreshold", "thresholdHint", "setMinSpeech", "minSpeechHint", "advanced", "greedyRow", "setGreedy", "samplingFields", "sliceRow", "setSlices", "stackRow", "setStack", "stackHint", "settingsReset", "avatarView", "motionView", "timelineBtn", "timelinePanel", "timelineClose", "timelineRecord", "interruptFadeChars", "timelineReply", "timelineExport", "timelineStatus", "timelineSpans", "timelineSpanRows", "timelineEvents", "timelineEventRows"];
 const ui = Object.fromEntries(ids.map((id) => [id, document.getElementById(id)]));
 const interruptFadeMs = initInterruptFade(ui.interruptFadeChars, location.search);
 let timelineDirty = false;
@@ -75,6 +75,19 @@ let captureNode = null;
 let micAnalyser = null;
 let playbackContext = null;
 let playbackNode = null;
+let callPaused = false;
+let pauseBusy = false;
+let pausedAtMs = null;
+let mediaClockShiftMs = 0;
+let resumeCamera = false;
+let playbackTransition = Promise.resolve();
+const videoResumeWaiters = [];
+function mediaNow() {
+  return (pausedAtMs ?? performance.now()) - mediaClockShiftMs;
+}
+function releaseVideoResumeWaiters() {
+  for (const resume of videoResumeWaiters.splice(0)) resume();
+}
 let activeCaption = null;
 let playbackClock = null;
 const playbackTransitions = [];
@@ -91,9 +104,15 @@ const mediaGate = new ReplyMediaGate({
   record: (event) => session.record("local", event),
   isPageHidden: () => document.hidden,
 });
-const videoView = new VideoFrameView(ui.avatarView, { now: () => performance.now(), onReplyShown: (responseId) => mediaGate.shown(responseId) });
+const videoView = new VideoFrameView(ui.avatarView, { now: mediaNow, onReplyShown: (responseId) => mediaGate.shown(responseId) });
+const decodeVideo = videoView.decode;
+videoView.decode = async (bytes) => {
+  const picture = await decodeVideo(bytes);
+  if (callPaused) await new Promise((resolve) => videoResumeWaiters.push(resolve));
+  return picture;
+};
 registerPluginRenderer(JPEG_FRAME, jpegFrameRenderer(videoView));
-const motionView = new MotionView(ui.motionView, { now: () => performance.now(), onReplyShown: (responseId) => mediaGate.shown(responseId) });
+const motionView = new MotionView(ui.motionView, { now: mediaNow, onReplyShown: (responseId) => mediaGate.shown(responseId) });
 registerPluginRenderer(SMPLH_FLAME_MOTION, smplhFlameMotionRenderer(motionView));
 let playbackAnalyser = null;
 let playbackRate = 24000;
@@ -165,10 +184,16 @@ function setButtons() {
   ui.muteBtn.setAttribute("aria-pressed", String(muted));
   ui.muteBtn.setAttribute("aria-label", muted ? "Unmute microphone" : "Mute microphone");
   ui.muteBtn.title = muted ? "Unmute microphone" : "Mute microphone";
+  ui.pauseBtn.disabled = !isReady() || pauseBusy;
+  ui.pauseBtn.setAttribute("aria-pressed", String(callPaused));
+  ui.pauseBtn.setAttribute("aria-label", callPaused ? "Resume call" : "Pause call");
+  ui.pauseBtn.title = callPaused ? "Resume call" : "Pause call";
+  ui.pauseBtn.textContent = callPaused ? "▶" : "Ⅱ";
   // note (wenyao): hidden is an HTML property that SVG elements do not reflect, so the icons toggle the attribute.
   ui.micOn.toggleAttribute("hidden", muted);
   ui.micOff.toggleAttribute("hidden", !muted);
   camera.render(Boolean(session && session.image && isReady()));
+  if (callPaused) ui.cameraBtn.disabled = true;
   settings.lock(call);
 }
 
@@ -193,6 +218,7 @@ function mood(micLevel, modelLevel, now) {
     if (remoteBusy) return { mood: "idle", level: 0, line: "Someone else is talking to it, try again soon" };
     return { mood: "idle", level: 0, line: "" };
   }
+  if (callPaused) return { mood: "idle", level: 0, line: "Paused" };
   if (session.turnBased) return turnMood(micLevel, modelLevel, now);
   if (now - lastModelLoudAt < MODEL_HOLD_MS) return { mood: "speaking", level: modelLevel, line: "" };
   if (muted) return { mood: "idle", level: 0, line: "Microphone muted" };
@@ -215,16 +241,16 @@ function turnMood(micLevel, modelLevel, now) {
 
 function render(now) {
   syncPlaybackClock();
-  const micLevel = muted ? 0 : levelOf(micAnalyser);
-  const modelLevel = levelOf(playbackAnalyser);
+  const micLevel = muted || callPaused ? 0 : levelOf(micAnalyser);
+  const modelLevel = callPaused ? 0 : levelOf(playbackAnalyser);
   if (modelLevel > MODEL_TALK_LEVEL) lastModelLoudAt = now;
   if (micLevel > MIC_TALK_LEVEL) lastMicLoudAt = now;
   const state = mood(micLevel, modelLevel, now);
   if (state.mood === "speaking") lastSpokeAt = now;
-  orb.frame(now, state.level, state.mood);
-  videoView.draw();
+  if (!callPaused) orb.frame(now, state.level, state.mood);
+  if (!callPaused) videoView.draw();
   if (!ui.avatarView.hidden && !ui.orb.hidden) ui.orb.hidden = true;
-  motionView.draw();
+  if (!callPaused) motionView.draw();
   if (!ui.motionView.hidden && !ui.orb.hidden) ui.orb.hidden = true;
   if (ui.statusLine.textContent !== state.line) ui.statusLine.textContent = state.line;
   ui.caption.dataset.fade = String(!(session && session.responseOpen) && now - lastSpokeAt > CAPTION_FADE_MS);
@@ -234,14 +260,18 @@ function render(now) {
 function tick() {
   if (document.hidden) syncPlaybackClock();
   if (timelineDirty && ui.timelinePanel.dataset.open === "true") renderTimeline();
-  ui.interruptBtn.disabled = mutedResponse || !isOpen() || performance.now() - lastModelLoudAt > INTERRUPT_WINDOW_MS;
+  const lastReply = session?.reply(session.lastReplyId);
+  const pausedReply = callPaused && lastReply && !lastReply.stopped &&
+    (session.responseOpen || lastReply.playedMs < lastReply.queuedMs);
+  ui.interruptBtn.disabled = mutedResponse || !isOpen() ||
+    (!pausedReply && performance.now() - lastModelLoudAt > INTERRUPT_WINDOW_MS);
   let label;
   let pill;
   if (isOpen() && sessionStart !== null) {
     const elapsedSeconds = Math.floor((performance.now() - sessionStart) / 1000);
     const shownSeconds = SESSION_CAP_S === null ? elapsedSeconds : Math.max(0, SESSION_CAP_S - elapsedSeconds);
-    label = `${Math.floor(shownSeconds / 60)}:${String(shownSeconds % 60).padStart(2, "0")}`;
-    pill = "live";
+    label = callPaused ? "paused" : `${Math.floor(shownSeconds / 60)}:${String(shownSeconds % 60).padStart(2, "0")}`;
+    pill = callPaused ? "busy" : "live";
     if (SESSION_CAP_S !== null && shownSeconds === 0) {
       sessionStart = null;
       closeNow().catch((error) => warn(error.message));
@@ -265,7 +295,9 @@ function tick() {
   }
   ui.statusText.textContent = label;
   ui.statusPill.dataset.state = pill;
-  ui.hint.textContent = isOpen() && sessionStart !== null ? "Just talk. Interrupt it any time by speaking." : "";
+  ui.hint.textContent = isOpen() && sessionStart !== null
+    ? callPaused ? "Microphone, camera and playback are paused." : "Just talk. Interrupt it any time by speaking."
+    : "";
 }
 
 async function pollStatus() {
@@ -367,9 +399,9 @@ function renderHeard() {
 }
 
 async function startCamera() {
-  if (!session || !session.image) return;
+  if (!session || !session.image || callPaused) return;
   const activeSession = session;
-  const started = camera.start(activeSession, () => session === activeSession && isReady());
+  const started = camera.start(activeSession, () => session === activeSession && isReady() && !callPaused);
   setButtons();
   try {
     await started;
@@ -506,7 +538,7 @@ function renderTimeline() {
 
 async function ensurePlayback(rate) {
   if (playbackContext && playbackRate === rate) {
-    await playbackContext.resume();
+    if (!callPaused) await playbackContext.resume();
     return;
   }
   if (playbackContext) await playbackContext.close().catch(() => {});
@@ -537,7 +569,12 @@ async function ensurePlayback(rate) {
   playbackAnalyser = playbackContext.createAnalyser();
   playbackAnalyser.fftSize = 2048;
   playbackNode.connect(playbackAnalyser);
-  await playbackContext.resume();
+  if (callPaused) {
+    playbackNode.port.postMessage({ type: "call-pause" });
+    await playbackContext.suspend();
+  } else {
+    await playbackContext.resume();
+  }
 }
 
 function resetPlaybackClock() {
@@ -546,7 +583,7 @@ function resetPlaybackClock() {
 }
 
 function syncPlaybackClock() {
-  if (!session || playbackContext?.state !== "running"
+  if (!session || callPaused || playbackContext?.state !== "running"
     || (!playbackClock && !playbackTransitions.length)) return;
   const { contextTime, performanceTime } = playbackContext.getOutputTimestamp();
   if (!(performanceTime > 0) || !Number.isFinite(contextTime)) return;
@@ -642,6 +679,7 @@ function sessionListeners() {
       }
       if (!open && status === "cancelled") {
         videoView.drop(id);
+        if (callPaused) videoView.sequence += 1;
         motionView.drop(id);
       }
       renderTranscript();
@@ -661,7 +699,10 @@ async function connect() {
   connecting = true;
   publicTools?.clear();
   await stopInput();
+  await playbackTransition.catch(() => {});
   stopCamera();
+  mediaClockShiftMs = 0;
+  releaseVideoResumeWaiters();
   sessionStart = null;
   muted = false;
   session = null;
@@ -718,6 +759,7 @@ async function connect() {
     activeSocket.addEventListener("close", async (event) => {
       if (socket !== activeSocket) return;
       publicTools?.clear();
+      endPause();
       connecting = false;
       socket = null;
       activeSession.dismissScreen();
@@ -741,14 +783,14 @@ async function connect() {
 }
 
 function feedInput(frame) {
-  if (!isReady()) return;
+  if (!isReady() || callPaused) return;
   // Muting sends silence rather than stopping, so the unit clock keeps going.
   if (muted) frame.fill(0);
   session.pushInput(frame);
 }
 
 async function startMic() {
-  if (startingMic || captureStream || !isReady()) return;
+  if (startingMic || captureStream || !isReady() || callPaused) return;
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) throw new Error("Microphone capture needs Chrome on an HTTPS page.");
   startingMic = true;
   const generation = micGeneration;
@@ -756,15 +798,15 @@ async function startMic() {
   setButtons();
   let pendingStream = null;
   let pendingContext = null;
-  const stale = () => generation !== micGeneration || socket !== activeSocket || !isReady();
+  const stale = () => generation !== micGeneration || socket !== activeSocket || !isReady() || callPaused;
   try {
     pendingStream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true, ...settings.micConstraint() }, video: false });
     // Note (ruoyu): device names are only visible once the microphone permission is granted.
     settings.refreshDevices().catch(() => {});
-    if (stale()) throw new Error("the session changed while the microphone permission was pending");
+    if (stale()) return;
     pendingContext = new AudioContext({ latencyHint: "interactive" });
     await pendingContext.audioWorklet.addModule("worklet.js");
-    if (stale()) throw new Error("the session changed while the microphone was starting");
+    if (stale()) return;
     const source = pendingContext.createMediaStreamSource(pendingStream);
     const pendingNode = new AudioWorkletNode(pendingContext, "capture-processor", {
       processorOptions: { sourceRate: pendingContext.sampleRate, targetRate: session.inputRate, frameSamples: session.packetSamples },
@@ -776,7 +818,7 @@ async function startMic() {
     analyser.fftSize = 2048;
     source.connect(analyser);
     await pendingContext.resume();
-    if (stale()) throw new Error("the session changed while the microphone was starting");
+    if (stale()) return;
     captureStream = pendingStream;
     captureContext = pendingContext;
     captureNode = pendingNode;
@@ -790,8 +832,10 @@ async function startMic() {
   } finally {
     if (pendingStream) pendingStream.getTracks().forEach((track) => track.stop());
     if (pendingContext) await pendingContext.close().catch(() => {});
+    const retry = generation !== micGeneration && socket === activeSocket && isReady() && !callPaused;
     startingMic = false;
     setButtons();
+    if (retry) startMic().catch((error) => warn(`Microphone: ${error.message}`, true));
   }
 }
 
@@ -806,12 +850,71 @@ async function stopInput() {
   setButtons();
 }
 
+function endPause() {
+  if (!callPaused) return;
+  mediaClockShiftMs += performance.now() - pausedAtMs;
+  pausedAtMs = null;
+  callPaused = false;
+  session?.setCallPaused(false, false);
+  resumeCamera = false;
+  playbackNode?.port.postMessage({ type: "call-resume" });
+  videoView.sequence += 1;
+  releaseVideoResumeWaiters();
+}
+
+async function pauseCall() {
+  if (!isReady() || callPaused || pauseBusy) return;
+  pauseBusy = true;
+  callPaused = true;
+  session.setCallPaused(true);
+  pausedAtMs = performance.now();
+  resumeCamera = camera.active || camera.starting;
+  playbackNode?.port.postMessage({ type: "call-pause" });
+  const stoppedInput = stopInput();
+  stopCamera();
+  playbackTransition = playbackContext?.suspend() || Promise.resolve();
+  setButtons();
+  tick();
+  try {
+    await Promise.all([stoppedInput, playbackTransition]);
+  } finally {
+    pauseBusy = false;
+    setButtons();
+  }
+}
+
+async function resumeCall() {
+  if (!isReady() || !callPaused || pauseBusy) return;
+  pauseBusy = true;
+  mediaClockShiftMs += performance.now() - pausedAtMs;
+  pausedAtMs = null;
+  callPaused = false;
+  session.setCallPaused(false);
+  const restartCamera = resumeCamera;
+  resumeCamera = false;
+  playbackNode?.port.postMessage({ type: "call-resume" });
+  playbackTransition = playbackContext?.resume() || Promise.resolve();
+  releaseVideoResumeWaiters();
+  startMic().catch((error) => warn(`Microphone: ${error.message}`, true));
+  if (restartCamera) startCamera().catch((error) => warn(`Camera: ${error.message}`));
+  setButtons();
+  tick();
+  try {
+    await playbackTransition;
+  } finally {
+    pauseBusy = false;
+    setButtons();
+  }
+}
+
 async function closeNow() {
   publicTools?.clear();
   session?.dismissScreen();
   await stopInput();
   if (playbackNode) playbackNode.port.postMessage({ type: "clear" });
   mediaGate.clear();
+  await playbackTransition.catch(() => {});
+  endPause();
   if (session && isOpen()) session.close();
   else if (socket) socket.close();
   setButtons();
@@ -827,6 +930,7 @@ function interrupt() {
   if (playbackNode && session?.turnBased && replyId) {
     playbackNode.port.postMessage({ type: "cancel", responseId: replyId, allQueued: true, fadeMs: interruptFadeMs() });
     videoView.drop(replyId);
+    if (callPaused) videoView.sequence += 1;
   } else if (playbackNode) {
     playbackNode.port.postMessage({ type: "clear" });
   }
@@ -843,6 +947,7 @@ ui.muteBtn.addEventListener("click", () => {
   muted = !muted;
   setButtons();
 });
+ui.pauseBtn.addEventListener("click", () => (callPaused ? resumeCall() : pauseCall()).catch((error) => warn(error.message, true)));
 ui.cameraBtn.addEventListener("click", () => (camera.active ? stopCamera() : startCamera().catch((error) => warn(`Camera: ${error.message}`))));
 ui.interruptBtn.addEventListener("click", interrupt);
 ui.endBtn.addEventListener("click", () => closeNow().catch((error) => warn(error.message)));

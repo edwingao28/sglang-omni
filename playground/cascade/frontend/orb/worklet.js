@@ -64,6 +64,7 @@ class PlaybackProcessor extends AudioWorkletProcessor {
     this.playingSamples = 0;
     this.clockRunning = false;
     this.ended = false;
+    this.callPaused = false;
     this.reportEvery = Math.max(1, Math.round(sampleRate * 0.02));
     this.sinceReport = 0;
     this.port.onmessage = ({ data }) => {
@@ -89,6 +90,12 @@ class PlaybackProcessor extends AudioWorkletProcessor {
         if (this.cancelledReplies.has(data.responseId)) return;
         if (!this.queue.length || !data.responseId || this.queue.at(-1).responseId === data.responseId) this.ended = true;
         if (this.queuedSamples > 0) this.started = true;
+      } else if (data.type === "call-pause") {
+        this.callPaused = true;
+        this.reportClock(false, 0, "call_pause");
+        this.report(false);
+      } else if (data.type === "call-resume") {
+        this.callPaused = false;
       } else if (data.type === "cancel") {
         // A manual interrupt can arrive after the server has opened the next reply.
         if (data.allQueued) {
@@ -200,6 +207,10 @@ class PlaybackProcessor extends AudioWorkletProcessor {
 
   process(_inputs, outputs) {
     const output = outputs[0][0];
+    if (this.callPaused) {
+      output.fill(0);
+      return true;
+    }
     if (!this.started && this.queuedSamples > 0 && this.queuedSamples >= this.initialSamples) this.started = true;
     for (let index = 0; index < output.length; index += 1) {
       let value = 0;
