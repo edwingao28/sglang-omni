@@ -294,9 +294,10 @@ export class DuplexSession {
     this.emit("underrun", responseId);
   }
 
-  // note (Haoling Pu): only a turn-based server stops its open reply on response.cancel; the player's truncate then cuts its history.
-  cancelReply() {
-    if (this.state === "ready" && this.turnBased && this.responseOpen) this.send("response.cancel");
+  // A tool result can reach the server before the browser sees the reply open.
+  cancelReply(awaitingToolSpeech = false) {
+    if (this.state !== "ready" || !this.turnBased) return;
+    if (this.responseOpen || (awaitingToolSpeech && this.granted.supports_cancel)) this.send("response.cancel");
   }
 
   get turnBased() {

@@ -149,7 +149,7 @@ function createApp(sessionOptions, capabilities = null, pageConfig = {}, search 
   };
 }
 
-test("Stop stays available during a public lookup and drops its late result", async () => {
+function startPendingLookup() {
   const app = createApp();
   app.run(`
     const sent = [];
@@ -157,9 +157,9 @@ test("Stop stays available during a public lookup and drops its late result", as
     let finishLookup;
     const pendingLookup = new Promise((resolve) => { finishLookup = resolve; });
     socket = { readyState: WebSocket.OPEN };
-    session = new DuplexSession({ transport: (event) => sent.push(event), now: () => 0 });
+    session = new DuplexSession({ transport: (event) => sent.push(event), now: () => 0, listeners: sessionListeners() });
     session.state = "ready";
-    session.granted = { interaction: "turn_based" };
+    session.granted = { interaction: "turn_based", supports_cancel: true };
     lookups = new LookupSession(session, () => pendingLookup, (answer) => shown.push(answer));
     lookups.handle({ type: "response.created", response: { id: "lookup-reply" } });
     lookups.handle({ type: "response.function_call_arguments.done", response_id: "lookup-reply",
@@ -168,6 +168,11 @@ test("Stop stays available during a public lookup and drops its late result", as
     lookups.handle({ type: "response.done", response: { id: "lookup-reply" } });
     tick();
   `);
+  return app;
+}
+
+test("Stop stays available during a public lookup and drops its late result", async () => {
+  const app = startPendingLookup();
   assert.equal(app.run("ui.interruptBtn.disabled"), false);
   app.run("interrupt()");
   app.run('finishLookup({ status: "ok", say: "Late forecast" })');
@@ -177,6 +182,30 @@ test("Stop stays available during a public lookup and drops its late result", as
     app.run('sent.filter((event) => event.type === "conversation.item.create").map((event) => JSON.parse(event.item.output).status).join(",")'),
     "interrupted",
   );
+});
+
+test("Stop after a submitted lookup silences its arriving reply but not the next question", async () => {
+  const app = startPendingLookup();
+  app.run('finishLookup({ status: "ok", say: "The result is nine." })');
+  await Promise.resolve();
+  app.run("tick()");
+  assert.equal(app.run("ui.interruptBtn.disabled"), false);
+  app.run("interrupt()");
+  assert.equal(app.run('sent.map((e) => e.type).join(",")'), "conversation.item.create,response.cancel");
+  app.run(`
+    function receive(event) {
+      session.handle(event);
+      lookups.handle(event);
+    }
+    receive({ type: "response.created", response: { id: "speech" } });
+  `);
+  assert.equal(app.run("mutedResponse"), true);
+  app.run(`
+    receive({ type: "response.done", response: { id: "speech", status: "cancelled" } });
+    receive({ type: "input_audio_buffer.speech_started" });
+    receive({ type: "response.created", response: { id: "fresh" } });
+  `);
+  assert.equal(app.run("mutedResponse"), false);
 });
 
 test("the playback comparison sets the worklet reserve without changing the default", async () => {
