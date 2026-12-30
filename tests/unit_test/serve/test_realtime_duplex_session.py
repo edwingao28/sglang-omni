@@ -5,12 +5,14 @@ from __future__ import annotations
 
 import base64
 import logging
+import time
 from dataclasses import dataclass, field
 from typing import Literal
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 from fastapi.testclient import TestClient
+from starlette.authentication import SimpleUser
 from starlette.testclient import WebSocketDenialResponse, WebSocketTestSession
 from starlette.websockets import WebSocketDisconnect
 
@@ -89,12 +91,18 @@ def build_test_client(
     limits: RuntimeLimits | None = None,
     max_connections: int = 4,
     is_running: bool = True,
+    resume_enabled: bool = False,
+    resume_grace_s: float = 30,
+    max_resume_log_events: int = 256,
 ) -> TestClient:
     deployment = RealtimeDeployment(
         capabilities=capabilities or Capabilities(),
         adapter_factory=lambda: adapter,
         limits=limits or RuntimeLimits(),
         max_connections=max_connections,
+        resume_enabled=resume_enabled,
+        resume_grace_s=resume_grace_s,
+        max_resume_log_events=max_resume_log_events,
     )
     app = create_app(
         Client(HealthCoordinator(is_running)),
@@ -931,3 +939,272 @@ def test_connection_that_never_opens_is_closed_and_frees_its_slot(
     assert errors[-1]["sglang"]["fatal"] is True
     assert reopened["type"] == "session.created"
     assert close_frame == (1008, "session_update_timeout")
+
+
+def resume_request(
+    token: str, last_event_seq: int, next_input_seq: int = 0
+) -> JsonObject:
+    return {
+        "type": "session.resume",
+        "resume_token": token,
+        "last_event_seq": last_event_seq,
+        "next_input_seq": next_input_seq,
+        "playback": {"generation": 1, "played_samples": 100, "queued_samples": 100},
+    }
+
+
+def test_resume_keeps_capacity_replays_missing_events_and_rotates_token() -> None:
+    adapter = ScriptedAdapter(reply=AUDIO_REPLY)
+    client = build_test_client(
+        adapter,
+        capabilities=Capabilities(output_modalities=("audio",)),
+        max_connections=1,
+        resume_enabled=True,
+    )
+    with client:
+        with client.websocket_connect("/v1/realtime?resume=1&token=owner-a") as first:
+            created = first.receive_json()
+            send_event(
+                first, "session.update", session={"output_modalities": ["audio"]}
+            )
+            updated = first.receive_json()
+            ready = first.receive_json()
+            append_audio(first, b"\0" * UNIT_BYTES, 0)
+            accepted = first.receive_json()
+            assert accepted["type"] == "sglang.input_audio.accepted"
+
+        assert updated["session"]["sglang"]["granted"]["supports_resume"] is True
+        assert ready["type"] == "session.resume_ready"
+        assert len(client.app.state.realtime_manager.active_sessions()) == 1
+        assert (
+            client.app.state.realtime_manager.sessions[
+                created["session"]["id"]
+            ].attached_websocket
+            is None
+        )
+        with pytest.raises(WebSocketDenialResponse):
+            with client.websocket_connect("/v1/realtime"):
+                pass
+
+        resume_url = (
+            f"/v1/realtime?resume_session_id={created['session']['id']}&token=owner-a"
+        )
+        with client.websocket_connect(
+            resume_url.replace("owner-a", "owner-b")
+        ) as foreign:
+            foreign.send_json(
+                resume_request(ready["resume_token"], accepted["sglang"]["server_seq"])
+            )
+            assert foreign.receive_json()["error"]["code"] == "resume_unavailable"
+
+        with client.websocket_connect(resume_url) as resumed:
+            resumed.send_json(
+                resume_request(ready["resume_token"], updated["sglang"]["server_seq"])
+            )
+            handshake = resumed.receive_json()
+            assert handshake["type"] == "session.resumed"
+            assert handshake["next_input_seq"] == 1
+            assert handshake["resume_token"] != ready["resume_token"]
+            replayed = receive_until(resumed, "session.replay_complete")
+            assert (
+                replayed[0]["sglang"]["server_seq"]
+                == updated["sglang"]["server_seq"] + 1
+            )
+            assert len(adapter.units) == 1
+            append_audio(resumed, b"\0" * UNIT_BYTES, 1)
+            assert receive_until(resumed, "sglang.input_audio.accepted")[-1]["seq"] == 1
+            send_event(resumed, "session.close")
+            assert (
+                receive_until(resumed, "session.closed")[-1]["reason"]
+                == "client_closed"
+            )
+
+        assert not client.app.state.realtime_manager.active_sessions()
+        with client.websocket_connect("/v1/realtime") as next_user:
+            assert next_user.receive_json()["type"] == "session.created"
+
+
+def test_resume_expires_and_rejects_missing_progress() -> None:
+    client = build_test_client(
+        ScriptedAdapter(),
+        capabilities=Capabilities(output_modalities=("audio",)),
+        max_connections=1,
+        resume_enabled=True,
+        resume_grace_s=0.05,
+    )
+    with client:
+        with client.websocket_connect("/v1/realtime?resume=1&token=owner-a") as first:
+            created = first.receive_json()
+            send_event(
+                first, "session.update", session={"output_modalities": ["audio"]}
+            )
+            updated = first.receive_json()
+            ready = first.receive_json()
+
+        resume_url = (
+            f"/v1/realtime?resume_session_id={created['session']['id']}&token=owner-a"
+        )
+        with client.websocket_connect(resume_url) as missing_progress:
+            missing_progress.send_json(
+                {"type": "session.resume", "resume_token": ready["resume_token"]}
+            )
+            assert (
+                missing_progress.receive_json()["error"]["code"] == "resume_unavailable"
+            )
+
+        time.sleep(0.1)
+        assert not client.app.state.realtime_manager.active_sessions()
+        with client.websocket_connect("/v1/realtime") as next_user:
+            assert next_user.receive_json()["type"] == "session.created"
+
+
+def test_resume_requires_opt_in_owner_and_audio_without_tools() -> None:
+    client = build_test_client(
+        ScriptedAdapter(),
+        capabilities=Capabilities(output_modalities=("audio",)),
+        resume_enabled=True,
+    )
+    with client:
+        with client.websocket_connect("/v1/realtime?resume=1") as anonymous:
+            assert anonymous.receive_json()["error"]["code"] == "resume_unavailable"
+        with client.websocket_connect(
+            "/v1/realtime?resume=1&token=owner-a"
+        ) as websocket:
+            websocket.receive_json()
+            send_event(
+                websocket,
+                "session.update",
+                session={
+                    "output_modalities": ["audio"],
+                    "tools": [{"type": "function", "name": "call"}],
+                },
+            )
+            assert websocket.receive_json()["error"]["code"] == "not_supported"
+            send_event(
+                websocket, "session.update", session={"output_modalities": ["audio"]}
+            )
+            assert websocket.receive_json()["type"] == "session.updated"
+            websocket.receive_json()
+            send_event(
+                websocket, "sglang.input_image.append", image="AA==", sglang={"t_ms": 0}
+            )
+            assert websocket.receive_json()["error"]["code"] == "not_supported"
+
+
+def test_old_connection_cannot_close_a_replacement() -> None:
+    client = build_test_client(
+        ScriptedAdapter(),
+        capabilities=Capabilities(output_modalities=("audio",)),
+        max_connections=1,
+        resume_enabled=True,
+    )
+    with client:
+        with client.websocket_connect("/v1/realtime?resume=1&token=owner-a") as first:
+            created = first.receive_json()
+            send_event(
+                first, "session.update", session={"output_modalities": ["audio"]}
+            )
+            updated = first.receive_json()
+            ready = first.receive_json()
+            resume_url = f"/v1/realtime?resume_session_id={created['session']['id']}&token=owner-a"
+            with client.websocket_connect(resume_url) as replacement:
+                replacement.send_json(
+                    resume_request(
+                        ready["resume_token"], updated["sglang"]["server_seq"]
+                    )
+                )
+                assert replacement.receive_json()["type"] == "session.resumed"
+                assert replacement.receive_json()["type"] == "session.replay_complete"
+                first.close()
+                assert len(client.app.state.realtime_manager.active_sessions()) == 1
+                append_audio(replacement, b"\0" * UNIT_BYTES, 0)
+                assert (
+                    receive_until(replacement, "sglang.input_audio.accepted")[-1]["seq"]
+                    == 0
+                )
+                send_event(replacement, "session.close")
+                assert (
+                    receive_until(replacement, "session.closed")[-1]["reason"]
+                    == "client_closed"
+                )
+
+
+def test_resume_rejects_an_evicted_event_gap() -> None:
+    client = build_test_client(
+        ScriptedAdapter(),
+        capabilities=Capabilities(output_modalities=("audio",)),
+        resume_enabled=True,
+        max_resume_log_events=1,
+    )
+    with client:
+        with client.websocket_connect("/v1/realtime?resume=1&token=owner-a") as first:
+            created = first.receive_json()
+            send_event(
+                first, "session.update", session={"output_modalities": ["audio"]}
+            )
+            first.receive_json()
+            ready = first.receive_json()
+        resume_url = (
+            f"/v1/realtime?resume_session_id={created['session']['id']}&token=owner-a"
+        )
+        with client.websocket_connect(resume_url) as resumed:
+            resumed.send_json(resume_request(ready["resume_token"], 0))
+            assert resumed.receive_json()["error"]["code"] == "resume_unavailable"
+
+
+@pytest.mark.parametrize(
+    "query", ["resume=1&token=owner-a", "resume_session_id=unknown&token=owner-a"]
+)
+def test_resume_rejects_direct_browser_origin_by_default(query: str) -> None:
+    client = build_test_client(
+        ScriptedAdapter(),
+        capabilities=Capabilities(output_modalities=("audio",)),
+        resume_enabled=True,
+    )
+    with client:
+        with pytest.raises(WebSocketDisconnect) as denied:
+            with client.websocket_connect(
+                f"/v1/realtime?{query}",
+                headers={"origin": "https://unrelated.example"},
+            ):
+                pass
+        assert denied.value.code == 1008
+
+
+def test_resume_binds_authenticated_users_sharing_a_gateway_token() -> None:
+    client = build_test_client(
+        ScriptedAdapter(),
+        capabilities=Capabilities(output_modalities=("audio",)),
+        resume_enabled=True,
+    )
+
+    class Gateway:
+        def __init__(self, app):
+            self.app = app
+
+        async def __call__(self, scope, receive, send):
+            if scope["type"] == "websocket":
+                scope["user"] = SimpleUser(dict(scope["headers"])[b"user"].decode())
+            await self.app(scope, receive, send)
+
+    client.app.add_middleware(Gateway)
+    with client:
+        with client.websocket_connect(
+            "/v1/realtime?resume=1&token=shared", headers={"user": "a"}
+        ) as first:
+            created = first.receive_json()
+            send_event(
+                first, "session.update", session={"output_modalities": ["audio"]}
+            )
+            updated = first.receive_json()
+            ready = first.receive_json()
+        url = f"/v1/realtime?resume_session_id={created['session']['id']}&token=shared"
+        request = resume_request(ready["resume_token"], updated["sglang"]["server_seq"])
+        with client.websocket_connect(url, headers={"user": "b"}) as foreign:
+            foreign.send_json(request)
+            assert foreign.receive_json()["error"]["code"] == "resume_unavailable"
+        with client.websocket_connect(url, headers={"user": "a"}) as same:
+            same.send_json(request)
+            receive_until(same, "session.replay_complete")
+            send_event(same, "session.close")
+            receive_until(same, "session.closed")

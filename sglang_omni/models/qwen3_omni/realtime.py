@@ -16,4 +16,6 @@ def build_realtime_deployment(
     return replace(
         session_deployment.build_realtime_deployment(client, pipeline_config),
         max_connections=pipeline_config.max_sessions,
+        resume_enabled=pipeline_config.realtime_resume_enabled,
+        max_resume_log_events=2048,
     )
