@@ -753,7 +753,14 @@ class SessionGraphRunner(CoordinatorSessions):
             for _, owners in reserved_routes.values():
                 self.release_session_owners(set(owners))
             for identity in reversed(list(nodes.values())):
-                await self.close_session(identity)
+                try:
+                    await self.close_session(identity)
+                except Exception:
+                    logger.exception(
+                        "could not close node %s after graph %s failed to open",
+                        identity.id,
+                        session_id,
+                    )
             raise
         return nodes
 
