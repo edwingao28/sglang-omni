@@ -41,18 +41,24 @@ export class LookupSession {
     this.context = null;
     this.seen = new Set();
     this.pending = new Map();
+    this.followUp = null;
   }
 
   close() {
     for (const controller of this.pending.values()) controller.abort();
     this.pending.clear();
+    this.followUp = null;
     this.session = null;
     this.context = null;
     this.response = null;
   }
 
   get hasPending() {
-    return this.pending.size > 0;
+    return this.pending.size > 0 || this.followUp !== null;
+  }
+
+  get awaitingSpeech() {
+    return this.followUp === "waiting";
   }
 
   stopPending() {
@@ -63,6 +69,7 @@ export class LookupSession {
 
   send(callId, output) {
     if (this.session?.state !== "ready") return;
+    if (output.status !== "interrupted") this.followUp = "waiting";
     this.session.send("conversation.item.create", {
       item: { type: "function_call_output", call_id: callId, output: JSON.stringify(output) },
     });
@@ -79,16 +86,19 @@ export class LookupSession {
   handle(event) {
     if (!this.session) return;
     if (event.type === "input_audio_buffer.speech_started") {
+      this.followUp = null;
       this.interruptPending();
       this.response = null;
       return;
     }
     if (event.type === "response.created") {
       this.interruptPending();
+      this.followUp = this.awaitingSpeech ? "speaking" : null;
       this.response = event.response?.id || null;
       return;
     }
     if (event.type === "response.done" && event.response?.id === this.response) {
+      if (this.followUp === "speaking") this.followUp = null;
       this.response = null;
       return;
     }

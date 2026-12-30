@@ -667,7 +667,8 @@ function sessionListeners() {
     },
     response: ({ open, id, status }) => {
       if (open) {
-        mutedResponse = false;
+        // A stopped lookup may already have its speech reply in flight.
+        if (!lookups?.awaitingSpeech) mutedResponse = false;
         mediaGate.open(id);
 
       }
@@ -945,7 +946,7 @@ function interrupt() {
   lookups?.stopPending();
   const replyId = session?.lastReplyId;
   if (timeline.enabled && replyId) timeline.mark("response.cancel_requested", replyId);
-  session?.cancelReply();
+  session?.cancelReply(lookups?.awaitingSpeech);
   mediaGate.clear();
   if (playbackNode && session?.turnBased && replyId) {
     playbackNode.port.postMessage({ type: "cancel", responseId: replyId, allQueued: true, fadeMs: interruptFadeMs() });
