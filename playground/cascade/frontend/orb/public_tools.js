@@ -86,9 +86,14 @@ export class LookupSession {
   handle(event) {
     if (!this.session) return;
     if (event.type === "input_audio_buffer.speech_started") {
-      this.followUp = null;
+      // A stopped lookup can still open its reply while the next question is being spoken.
+      if (!this.awaitingSpeech) this.followUp = null;
       this.interruptPending();
       this.response = null;
+      return;
+    }
+    if (event.type === "conversation.item.input_audio_transcription.completed" && event.transcript?.trim()) {
+      this.followUp = null;
       return;
     }
     if (event.type === "response.created") {
