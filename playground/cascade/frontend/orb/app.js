@@ -669,8 +669,8 @@ function sessionListeners() {
       if (open) {
         // A stopped lookup may already have its speech reply in flight.
         if (!lookups?.awaitingSpeech) mutedResponse = false;
+        else if (mutedResponse) session.played(id, 0, true);
         mediaGate.open(id);
-
       }
       awaitingAudio = open;
       setButtons();

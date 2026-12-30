@@ -514,8 +514,10 @@ export class DuplexSession {
       }
       case "response.output_text.delta":
       case "response.output_audio_transcript.delta": {
+        const reply = this.reply(event.response_id || this.responseId);
+        // A reply cut before playback has no audible text to add to the transcript.
+        if (reply?.stopped && reply.playedMs === 0) break;
         this.transcript += event.delta || "";
-        const reply = this.reply(event.response_id);
         if (reply) {
           reply.text += event.delta || "";
           this.advanceCaption(reply);

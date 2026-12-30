@@ -193,19 +193,29 @@ test("Stop after a submitted lookup silences its arriving reply but not the next
   app.run("interrupt()");
   assert.equal(app.run('sent.map((e) => e.type).join(",")'), "conversation.item.create,response.cancel");
   app.run(`
+    document.createElement = () => ({});
+    ui.caption.replaceChildren = (...spans) => { ui.caption.textContent = spans.map((span) => span.textContent).join(""); };
+    ui.transcript.replaceChildren = () => {};
     function receive(event) {
       session.handle(event);
       lookups.handle(event);
     }
     receive({ type: "response.created", response: { id: "speech" } });
+    receive({ type: "response.output_audio_transcript.delta", response_id: "speech", delta: "Late answer" });
   `);
   assert.equal(app.run("mutedResponse"), true);
+  assert.equal(app.run("ui.caption.textContent"), "");
+  assert.equal(app.run("session.transcript"), "");
   app.run(`
     receive({ type: "response.done", response: { id: "speech", status: "cancelled" } });
     receive({ type: "input_audio_buffer.speech_started" });
     receive({ type: "response.created", response: { id: "fresh" } });
+    receive({ type: "response.output_text.delta", response_id: "speech", delta: "Old tail" });
+    receive({ type: "response.output_audio_transcript.delta", response_id: "fresh", delta: "New answer" });
   `);
   assert.equal(app.run("mutedResponse"), false);
+  assert.equal(app.run("ui.caption.textContent"), "New answer");
+  assert.equal(app.run("session.transcript"), "New answer");
 });
 
 test("the playback comparison sets the worklet reserve without changing the default", async () => {
