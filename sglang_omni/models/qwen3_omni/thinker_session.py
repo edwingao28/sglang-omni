@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from queue import Queue
 
@@ -20,10 +21,11 @@ from sglang_omni.models.qwen3_omni.request_builders import (
     compute_mrope_positions,
     extract_thinker_model_inputs,
     should_generate_audio_output,
+    thinker_max_new_tokens,
 )
 from sglang_omni.proto.request import OmniRequest, StagePayload
 from sglang_omni.proto.session import SessionIdentity, TimedChunk
-from sglang_omni.proto.streams import REPLY_TRUNCATED
+from sglang_omni.proto.streams import HISTORY_TURN_REJECTED, REPLY_TRUNCATED
 from sglang_omni.scheduling.message import OutgoingMessage
 from sglang_omni.scheduling.sglang_backend.ar_session import (
     ARSessionAdapter,
@@ -42,6 +44,7 @@ CODEC_FRAME_MS = 80
 PREFILL_TEXT_ROWS = 3
 
 ModelInputs = dict[str, torch.Tensor | list[torch.Tensor] | bool]
+logger = logging.getLogger(__name__)
 
 
 @dataclass(kw_only=True)
@@ -53,6 +56,7 @@ class ThinkerUnit:
     model_inputs: ModelInputs
     prompt_start: int
     prefix_model_inputs: ModelInputs
+    group_start: int = 0
     # Note (ruoyu): A cut that lands while the unit generates cannot reach the native KV it was prefilled on, so the unit records the aborted turn it refilled and whether such a cut made that KV stale.
     refilled_turn: int | None = None
     has_stale_kv: bool = False
@@ -68,6 +72,13 @@ class PendingTurn:
 
 
 @dataclass(kw_only=True)
+class HistoryGroup:
+    start: int
+    model_inputs: ModelInputs
+    prefix_model_inputs: ModelInputs
+
+
+@dataclass(kw_only=True)
 class ThinkerHistory:
     ids: list[int] = field(default_factory=list)
     model_inputs: ModelInputs = field(default_factory=dict)
@@ -76,12 +87,15 @@ class ThinkerHistory:
     last_prompt_start: int = 0
     last_reply_start: int = 0
     model_inputs_before_last_prompt: ModelInputs = field(default_factory=dict)
+    system_prefix_ids: list[int] = field(default_factory=list)
+    groups: list[HistoryGroup] = field(default_factory=list)
     unit: ThinkerUnit | None = None
     pending: PendingTurn | None = None
     # Note (Junnan Li): A truncate of a committed reply cuts KV the native session cannot cut, so units re-prefill the whole history until one commits with no cut landed while it ran.
     rebuild: bool = False
     # note (luojiaxuan): Whether the native session of the unit prepared but not yet built is reset; None when no unit waits for its build.
     prepared_reset: bool | None = None
+    trimmed_before_unit: bool = False
 
 
 def heard_tokens(audio_end_ms: float) -> int:
@@ -135,12 +149,15 @@ class QwenThinkerSessionAdapter(ARSessionAdapter):
         *,
         speech_enabled: bool,
         is_speculative: bool = False,
+        fit_context: bool = False,
     ) -> None:
         self.tokenizer: PreTrainedTokenizerBase = tokenizer
         self.vocab_size: int = vocab_size
         self.thinker_config: Qwen3OmniMoeThinkerConfig = thinker_config
         self.speech_enabled = speech_enabled
         self.is_speculative: bool = is_speculative
+        self.fit_context = fit_context
+        self.max_request_tokens: int | None = None
         self.end_token_id: int = tokenizer.convert_tokens_to_ids("<|im_end|>")
         self.newline_ids: list[int] = tokenizer.encode("\n", add_special_tokens=False)
         self.states: dict[SessionIdentity, ThinkerHistory] = {}
@@ -229,10 +246,157 @@ class QwenThinkerSessionAdapter(ARSessionAdapter):
         payload: StagePayload,
     ) -> ARSessionPreparation:
         history = self.states[session_identity]
-        if history.last_turn in chunk.payload["carried_turns"]:
+        is_carried = (
+            history.last_turn is not None
+            and history.last_turn in chunk.payload["carried_turns"]
+        )
+        retained_ids = (
+            history.ids[: history.last_prompt_start] if is_carried else history.ids
+        )
+        retained_inputs = (
+            history.model_inputs_before_last_prompt
+            if is_carried
+            else history.model_inputs
+        )
+        groups = list(history.groups)
+        if is_carried and groups:
+            last_group = groups[-1]
+            if last_group.start >= len(retained_ids):
+                groups.pop()
+            else:
+                groups[-1] = HistoryGroup(
+                    start=last_group.start,
+                    model_inputs=last_group.prefix_model_inputs,
+                    prefix_model_inputs={},
+                )
+        else:
+            pass
+        drop_count = 0
+        if self.fit_context:
+            if self.max_request_tokens is None:
+                raise RuntimeError("Qwen session context limit is not initialized")
+            else:
+                pass
+            pipeline_state = Qwen3OmniPipelineState.from_dict(payload.data)
+            prompt = pipeline_state.prompt
+            prompt_ids = prompt["input_ids"].tolist()
+            pending = history.pending
+            if (
+                pending is not None
+                and pending.unit.turn in chunk.payload["carried_turns"]
+            ):
+                pending_ids = pending.unit.ids[: pending.unit.prompt_start]
+            elif pending is not None:
+                pending_ids = self.refilled_ids(pending)
+            else:
+                pending_ids = []
+            speaks = self.speech_enabled and should_generate_audio_output(payload)
+            reply_tokens = thinker_max_new_tokens(payload.request.params, speaks=speaks)
+            while True:
+                if drop_count == 0:
+                    candidate_ids = retained_ids
+                elif drop_count < len(groups):
+                    candidate_ids = [
+                        *history.system_prefix_ids,
+                        *retained_ids[groups[drop_count].start :],
+                    ]
+                else:
+                    candidate_ids = history.system_prefix_ids
+                if drop_count and pending_ids:
+                    unit_prefix = [
+                        *(
+                            []
+                            if candidate_ids == history.system_prefix_ids
+                            else self.separator(candidate_ids)
+                        ),
+                        *pending_ids[pending.unit.group_start :],
+                    ]
+                elif pending_ids:
+                    unit_prefix = pending_ids
+                else:
+                    unit_prefix = (
+                        []
+                        if candidate_ids == history.system_prefix_ids
+                        else self.separator(candidate_ids)
+                    )
+                candidate_prompt = (
+                    self.strip_system_prefix(prompt, prompt_ids)
+                    if candidate_ids or unit_prefix
+                    else prompt_ids
+                )
+                required_tokens = (
+                    len(candidate_ids)
+                    + len(unit_prefix)
+                    + len(candidate_prompt)
+                    + reply_tokens
+                )
+                if required_tokens <= self.max_request_tokens:
+                    break
+                elif drop_count == len(groups):
+                    reason = (
+                        f"Qwen session turn needs {required_tokens} tokens, above the "
+                        f"{self.max_request_tokens}-token context limit; shorten this turn or its output budget"
+                    )
+                    self.relay_reply_status(
+                        payload.request_id, {HISTORY_TURN_REJECTED: reason}
+                    )
+                    return ARSessionPreparation(bypass_generation=True)
+                else:
+                    drop_count += 1
+        else:
+            pass
+        if drop_count:
+            cut_start = (
+                groups[drop_count].start
+                if drop_count < len(groups)
+                else len(retained_ids)
+            )
+            dropped_tokens = cut_start - len(history.system_prefix_ids)
+            retained_ids = [*history.system_prefix_ids, *retained_ids[cut_start:]]
+            groups = [
+                HistoryGroup(
+                    start=group.start - dropped_tokens,
+                    model_inputs=group.model_inputs,
+                    prefix_model_inputs=group.prefix_model_inputs,
+                )
+                for group in groups[drop_count:]
+            ]
+            retained_inputs = {}
+            for group in groups:
+                retained_inputs = merge_model_inputs(
+                    retained_inputs, group.model_inputs
+                )
+            history.last_prompt_start = max(
+                0, history.last_prompt_start - dropped_tokens
+            )
+            history.last_reply_start = max(0, history.last_reply_start - dropped_tokens)
+            if groups:
+                before_last_prompt: ModelInputs = {}
+                for group in groups[:-1]:
+                    before_last_prompt = merge_model_inputs(
+                        before_last_prompt, group.model_inputs
+                    )
+                history.model_inputs_before_last_prompt = merge_model_inputs(
+                    before_last_prompt, groups[-1].prefix_model_inputs
+                )
+            else:
+                history.last_turn = None
+                history.last_prompt_start = 0
+                history.last_reply_start = 0
+                history.model_inputs_before_last_prompt = {}
+            history.rebuild = True
+            history.trimmed_before_unit = True
+            logger.info(
+                f"Qwen session dropped {dropped_tokens} history tokens; "
+                f"{len(retained_ids)} retained before the next turn"
+            )
+        else:
+            history.trimmed_before_unit = False
+        history.ids = retained_ids
+        history.model_inputs = retained_inputs
+        history.groups = groups
+        if is_carried:
             # Note (Junnan Li): The dialog asks again a turn whose committed reply never reached the client, so that turn leaves the history.
-            history.ids = history.ids[: history.last_prompt_start]
-            history.model_inputs = history.model_inputs_before_last_prompt
             history.last_turn = None
             history.rebuild = True
         else:
@@ -254,14 +418,31 @@ class QwenThinkerSessionAdapter(ARSessionAdapter):
             unit_ids = pending.unit.ids[: pending.unit.prompt_start]
             unit_model_inputs = dict(pending.unit.prefix_model_inputs)
             refilled_turn = None
+            group_start = pending.unit.group_start
         elif pending is not None:
             unit_ids = self.refilled_ids(pending)
             unit_model_inputs = dict(pending.unit.model_inputs)
             refilled_turn = pending.unit.turn
+            group_start = pending.unit.group_start
         else:
             unit_ids = []
             unit_model_inputs = {}
             refilled_turn = None
+            group_start = 0
+        if history.trimmed_before_unit and unit_ids:
+            separator_ids = (
+                []
+                if history.ids == history.system_prefix_ids
+                else self.separator(history.ids)
+            )
+            unit_ids = [
+                *separator_ids,
+                *unit_ids[group_start:],
+            ]
+            group_start = len(separator_ids)
+        else:
+            pass
+        history.trimmed_before_unit = False
         prompt = dict(pipeline_state.prompt)
         prompt_ids: list[int] = prompt["input_ids"].tolist()
         if history.ids or unit_ids:
@@ -269,7 +450,26 @@ class QwenThinkerSessionAdapter(ARSessionAdapter):
         else:
             pass
         if not unit_ids:
-            unit_ids = self.separator(history.ids)
+            unit_ids = (
+                []
+                if history.ids == history.system_prefix_ids
+                else self.separator(history.ids)
+            )
+            group_start = len(unit_ids)
+        else:
+            pass
+        if (
+            self.fit_context
+            and not history.system_prefix_ids
+            and not history.ids
+            and not unit_ids
+        ):
+            prompt_text = prompt["prompt_text"]
+            user_start = prompt_text.index("<|im_start|>user\n")
+            history.system_prefix_ids = self.tokenizer.encode(
+                prompt_text[:user_start], add_special_tokens=False
+            )
+            group_start = len(history.system_prefix_ids)
         else:
             pass
         model_inputs = extract_thinker_model_inputs(pipeline_state.thinker_inputs)
@@ -322,6 +522,7 @@ class QwenThinkerSessionAdapter(ARSessionAdapter):
             model_inputs=unit_model_inputs,
             prompt_start=prompt_start,
             prefix_model_inputs=prefix_model_inputs,
+            group_start=group_start,
             refilled_turn=refilled_turn,
             has_stale_kv=history.rebuild and not is_reset,
         )
@@ -418,18 +619,33 @@ class QwenThinkerSessionAdapter(ARSessionAdapter):
             history.model_inputs, inflight.model_inputs
         )
         history.last_turn = inflight.turn
+        if self.fit_context:
+            history.groups.append(
+                HistoryGroup(
+                    start=(
+                        len(history.ids)
+                        - len(inflight.ids)
+                        - len(output_ids)
+                        + inflight.group_start
+                    ),
+                    model_inputs=inflight.model_inputs,
+                    prefix_model_inputs=inflight.prefix_model_inputs,
+                )
+            )
+        else:
+            pass
         history.unit = None
         history.pending = None
         payload = request_data.stage_payload
         payload.data["thinker_out"] = {"output_ids": output_ids, "is_final": True}
         if request_data.finish_reason == FINISH_LENGTH_KIND:
-            self.relay_truncation(payload.request_id)
+            self.relay_reply_status(payload.request_id, {REPLY_TRUNCATED: True})
         else:
             pass
         return payload
 
-    def relay_truncation(self, request_id: str) -> None:
-        """Tell the talker, ahead of the end of the reply's text, that the reply stopped at the thinker's token budget."""
+    def relay_reply_status(self, request_id: str, status: dict[str, object]) -> None:
+        """The talker already has the payload, so report the decision before stream end."""
         assert self.outbox is not None
         self.outbox.put(
             OutgoingMessage(
@@ -437,6 +653,6 @@ class QwenThinkerSessionAdapter(ARSessionAdapter):
                 type="stream",
                 data=torch.empty(0, dtype=torch.long),
                 target=TALKER_STAGE,
-                metadata={REPLY_TRUNCATED: True},
+                metadata=status,
             )
         )

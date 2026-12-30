@@ -25,6 +25,7 @@ from sglang_omni.proto.streams import (
     CONFIGURE,
     CONFIGURED,
     CONTROL,
+    HISTORY_TURN_REJECTED,
     IMAGE,
     IMAGE_FRAME,
     INTERRUPT,
@@ -238,6 +239,7 @@ class SessionBridge(InteractionAdapter):
             TURN_STARTED: self.on_turn_started,
             TURN_DONE: self.on_turn_done,
             TURN_EMPTY: self.on_turn_empty,
+            HISTORY_TURN_REJECTED: self.on_history_turn_rejected,
             TURN_INTERRUPTED: partial(self.finish_response, "cancelled", "interrupted"),
             CONFIGURED: self.on_configured,
             REPLY_PROGRESS: self.on_progress,
@@ -730,6 +732,13 @@ class SessionBridge(InteractionAdapter):
         )
         self.response_id = None
         return events
+
+    def on_history_turn_rejected(self, output: OutputChunk) -> list[OutputEvent]:
+        return [
+            TurnFailure(
+                "invalid_request_error", "context_limit", str(output.payload["reason"])
+            )
+        ]
 
     def on_configured(self, output: OutputChunk) -> list[OutputEvent]:
         return []

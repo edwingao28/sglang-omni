@@ -291,3 +291,43 @@ def test_a_draft_verifies_a_session_turn_at_integer_positions(
         forward_batch.mrope_positions,
         (verify_positions + int(delta)).repeat(3, 1),
     )
+
+
+def test_context_fit_rebuilds_retained_images_and_audio_in_order(
+    adapter: QwenThinkerSessionAdapter,
+) -> None:
+    adapter.fit_context = True
+    adapter.max_request_tokens = 100000
+    native = NativeSession()
+    feature_lengths = [4000, 2400, 1600]
+    for turn, feature_length in ((1, feature_lengths[0]), (2, feature_lengths[1])):
+        turn_input = turn_payload(turn, feature_length, with_image=True)
+        adapter.prepare_unit(IDENTITY, unit_chunk(turn), turn_input)
+        request_data = adapter.build(IDENTITY, unit_chunk(turn), turn_input)
+        native.bind(adapter, request_data)
+        native.finish(adapter, request_data, [50 + turn, END])
+
+    history = adapter.states[IDENTITY]
+    third_input = turn_payload(3, feature_lengths[2], with_image=True)
+    third_prompt_tokens = len(third_input.data["prompt"]["input_ids"]) - len(
+        SYSTEM_PREFIX
+    )
+    kept_history_tokens = (
+        len(SYSTEM_PREFIX) + len(history.ids) - history.groups[1].start
+    )
+    adapter.max_request_tokens = kept_history_tokens + third_prompt_tokens + 8 + 1
+    assert adapter.prepare_unit(IDENTITY, unit_chunk(3), third_input).reset_history
+    native.ids = []
+    third = adapter.build(IDENTITY, unit_chunk(3), third_input)
+    request = native.bind(adapter, third)
+    assert request.origin_input_ids.count(VISION_START_TOKEN_ID) == 2
+    assert request.origin_input_ids.count(AUDIO_START_TOKEN_ID) == 2
+    assert_positions_match(request, feature_lengths[1:], 2)
+    image_rows = request.omni_model_inputs["image_embeds"]
+    rows_per_image = len(image_span()) - 2
+    assert image_rows[:rows_per_image].unique().tolist() == [-2.0]
+    assert image_rows[rows_per_image:].unique().tolist() == [-3.0]
+    assert (
+        request.omni_model_inputs["audio_feature_lengths"].tolist()
+        == feature_lengths[1:]
+    )

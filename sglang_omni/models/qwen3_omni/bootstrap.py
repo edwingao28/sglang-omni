@@ -38,6 +38,7 @@ def create_thinker_scheduler(
     prefill_coalesce_when_idle: bool = False,
     operator_selected_prefill_backend: bool = False,
     continuation_aware_admission: bool = True,
+    fit_context: bool = False,
 ) -> "OmniScheduler[SGLangARRequestData]":
     """Create the Qwen thinker scheduler."""
     # Note (Junnan Li): The engine, runner and scheduler imports stay in the factory: this module is imported by the platform layer before a device exists.
@@ -228,6 +229,7 @@ def create_thinker_scheduler(
             thinker_config,
             speech_enabled=speech_enabled,
             is_speculative=is_speculative,
+            fit_context=fit_context,
         )
 
     scheduler = OmniScheduler(
@@ -257,6 +259,14 @@ def create_thinker_scheduler(
     )
     if session_adapter is not None:
         session_adapter.outbox = scheduler.outbox
+        if fit_context:
+            session_adapter.max_request_tokens = (
+                scheduler.max_req_len
+                + 1
+                - scheduler.session_bridge.speculative_reserve_tokens
+            )
+        else:
+            pass
     else:
         pass
     return scheduler

@@ -50,6 +50,7 @@ from sglang_omni.proto.session import (
 from sglang_omni.proto.streams import (
     AUDIO,
     CONTROL,
+    HISTORY_TURN_REJECTED,
     INTERRUPT,
     PCM_F32,
     REPLY_PROGRESS,
@@ -57,6 +58,7 @@ from sglang_omni.proto.streams import (
     SESSION_CONTROL,
     TEXT,
     TURN_DONE,
+    TURN_EMPTY,
     TURN_STARTED,
     control_type,
 )
@@ -180,6 +182,7 @@ class StreamingVocoderBase(
         self.started_reply_units: set[str] = set()
         # A reply whose generation stopped at the talker's token budget; its turn.done carries the flag.
         self.truncated_reply_units: set[str] = set()
+        self.rejected_reply_units: dict[str, str] = {}
         self.session_units: dict[str, list[str]] = {}
         self.session_unit_audio_ms: dict[str, float] = {}
         self.pending_session_controls: dict[str, list[OutgoingMessage]] = {}
@@ -421,7 +424,19 @@ class StreamingVocoderBase(
         """The request's result, preceded for a Session unit by its reply progress and followed by the controls that waited for it."""
         messages: list[OutgoingMessage] = []
         operation = self.session_appends.get(request_id)
-        if operation is not None:
+        if operation is not None and request_id in self.rejected_reply_units:
+            messages.append(
+                self.session_control_message(
+                    request_id,
+                    operation,
+                    HISTORY_TURN_REJECTED,
+                    reason=self.rejected_reply_units[request_id],
+                )
+            )
+            messages.append(
+                self.session_control_message(request_id, operation, TURN_EMPTY)
+            )
+        elif operation is not None:
             messages.extend(self.reply_unit_start(request_id, operation))
             messages.append(self.reply_progress_message(request_id, operation))
             if self.is_reply_unit(operation):
@@ -547,6 +562,7 @@ class StreamingVocoderBase(
     def clear_stream_state(self, request_id: str) -> None:
         self.emitted_stream_ids.discard(request_id)
         self.truncated_reply_units.discard(request_id)
+        self.rejected_reply_units.pop(request_id, None)
         if request_id in self.pending_session_controls and not self.is_aborted(
             request_id
         ):
@@ -631,7 +647,11 @@ class StreamingVocoderBase(
         else:
             pass
         operation = self.session_appends.get(request_id)
-        if operation is not None and metadata.get(REPLY_TRUNCATED) is True:
+        reason = metadata.get(HISTORY_TURN_REJECTED)
+        if operation is not None and isinstance(reason, str):
+            self.rejected_reply_units[request_id] = reason
+            return None
+        elif operation is not None and metadata.get(REPLY_TRUNCATED) is True:
             # The talker reports a reply it could not finish; the flag rides the reply's turn.done, in order with its audio.
             self.truncated_reply_units.add(request_id)
             return None
@@ -751,9 +771,12 @@ class StreamingVocoderBase(
         event: str,
         *,
         truncated: bool = False,
+        reason: str | None = None,
     ) -> OutgoingMessage:
         payload: dict[str, object] = {"type": event}
-        if truncated:
+        if reason is not None:
+            payload["reason"] = reason
+        elif truncated:
             payload[REPLY_TRUNCATED] = True
         else:
             pass

@@ -1244,6 +1244,7 @@ def create_sglang_thinker_executor_from_config(
     prefill_coalesce_when_idle: bool = False,
     execution_mode: Literal["request", "session"] = "request",
     continuation_aware_admission: bool = True,
+    fit_context: bool = False,
 ) -> "OmniScheduler[SGLangARRequestData]":
     """Returns OmniScheduler for thinker."""
     from sglang_omni.scheduling.sglang_backend import pin_resolved_device_type
@@ -1441,6 +1442,7 @@ def create_sglang_thinker_executor_from_config(
             server_args_overrides
         ),
         continuation_aware_admission=continuation_aware_admission,
+        fit_context=fit_context,
     )
     from sglang.srt.runtime_context import get_schedule
 

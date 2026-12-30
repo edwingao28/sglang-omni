@@ -66,6 +66,17 @@ def test_a_turn_waits_for_the_previous_reply_to_be_done(dialog) -> None:
     assert events(outputs)[3:] == [("qwen.unit", 2)]
 
 
+def test_a_rejected_reply_allows_the_next_utterance_in_the_same_session(dialog):
+    hooks, outputs, context = dialog
+    append(hooks, context, audio(0))
+    append(hooks, context, control_chunk(COMMIT))
+    append(hooks, context, audio(20))
+    append(hooks, context, control_chunk(COMMIT))
+    assert events(outputs)[-1] == (TURN_QUEUED, 2)
+    append(hooks, context, control_chunk(TURN_EMPTY, turn=1))
+    assert events(outputs)[-1] == ("qwen.unit", 2)
+
+
 def test_speech_during_a_reply_interrupts_it_and_the_next_turn_follows(dialog) -> None:
     """A truncate refers to the reply whose output reached the client, not the queued turn started after it."""
     hooks, outputs, context = dialog
@@ -194,6 +205,14 @@ def test_an_empty_commit_and_an_overlong_utterance(dialog) -> None:
             context,
             TimedChunk("audio", 0, 1001, 0, bytes(32002), format=PCM16),
         )
+
+
+def test_camera_frame_at_first_audio_timestamp_is_part_of_the_utterance(dialog) -> None:
+    hooks, outputs, context = dialog
+    append(hooks, context, TimedChunk(IMAGE, 0, 0, 0, b"first", format=IMAGE_FRAME))
+    append(hooks, context, audio(0))
+    append(hooks, context, control_chunk(COMMIT))
+    assert outputs[-1].payload["images"] == [b"first"]
 
 
 def test_camera_frames_between_utterances_are_kept_only_within_reach(dialog) -> None:

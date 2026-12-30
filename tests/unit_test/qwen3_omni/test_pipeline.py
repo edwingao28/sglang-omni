@@ -1232,14 +1232,25 @@ def test_qwen_encoder_mem_reserve_routes_as_scheduler_group_value() -> None:
     assert make_stage(merged, "talker_ar").factory.encoder_mem_reserve is None
 
 
+def test_qwen_session_context_fit_flag_reaches_the_thinker_factory() -> None:
+    config = ConfigManager.from_file("examples/qwen3_omni/session_h200.yaml").config
+    merged = ConfigManager(config).merge_config(
+        [("thinker.factory.fit_context", "true")]
+    )
+    thinker_args = resolve_stage_factory_args(make_stage(merged, "thinker"), merged)
+    assert thinker_args["fit_context"] is True
+
+
 @pytest.mark.parametrize(
-    ("speech_enabled", "execution_mode", "has_draft"),
+    ("speech_enabled", "execution_mode", "has_draft", "fit_context"),
     [
-        (False, "request", False),
-        (True, "request", False),
-        (False, "session", False),
-        (True, "session", False),
-        (True, "session", True),
+        (False, "request", False, False),
+        (True, "request", False, False),
+        (False, "session", False, False),
+        (True, "session", False, False),
+        (True, "session", True, False),
+        (True, "session", False, True),
+        (True, "session", True, True),
     ],
 )
 def test_qwen_thinker_cuda_graph_capture_lifecycle(
@@ -1247,6 +1258,7 @@ def test_qwen_thinker_cuda_graph_capture_lifecycle(
     speech_enabled: bool,
     execution_mode: str,
     has_draft: bool,
+    fit_context: bool,
 ) -> None:
     from sglang.srt.arg_groups import model_override_base
 
@@ -1391,7 +1403,14 @@ def test_qwen_thinker_cuda_graph_capture_lifecycle(
     monkeypatch.setattr(
         omni_scheduler,
         "OmniScheduler",
-        lambda **kwargs: SimpleNamespace(outbox=Mock(), **kwargs),
+        lambda **kwargs: SimpleNamespace(
+            outbox=Mock(),
+            max_req_len=31,
+            session_bridge=SimpleNamespace(
+                speculative_reserve_tokens=2 if has_draft else 0
+            ),
+            **kwargs,
+        ),
     )
 
     session_runner = Mock()
@@ -1406,6 +1425,7 @@ def test_qwen_thinker_cuda_graph_capture_lifecycle(
         execution_mode=execution_mode,
         enable_async_decode=False,
         prefill_drain_below_batch_size=3,
+        fit_context=fit_context,
     )
 
     is_capturing = speech_enabled and execution_mode == "request"
@@ -1455,7 +1475,14 @@ def test_qwen_thinker_cuda_graph_capture_lifecycle(
         assert scheduler.model_runner is session_runner.return_value
         assert scheduler.session_adapter is session_adapter.return_value
         assert session_adapter.call_args.kwargs["is_speculative"] is has_draft
+        assert session_adapter.call_args.kwargs["fit_context"] is fit_context
         assert session_adapter.return_value.outbox is scheduler.outbox
+        if fit_context:
+            assert session_adapter.return_value.max_request_tokens == (
+                30 if has_draft else 32
+            )
+        else:
+            pass
 
 
 def test_qwen_thinker_enables_and_attests_breakable_prefill_graphs(

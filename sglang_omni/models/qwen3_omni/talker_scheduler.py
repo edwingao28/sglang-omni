@@ -20,6 +20,7 @@ from sglang_omni.models.qwen3_omni.config import TALKER_START_MIN_CHUNKS
 from sglang_omni.models.qwen3_omni.payload_types import NO_SPEECH
 from sglang_omni.pipeline.stage.stream_queue import StreamItem
 from sglang_omni.proto.request import StagePayload
+from sglang_omni.proto.streams import HISTORY_TURN_REJECTED
 from sglang_omni.scheduling.omni_scheduler import OmniScheduler, OmniSchedulerArguments
 from sglang_omni.scheduling.sglang_backend.ar_session import SessionUnit
 from sglang_omni.scheduling.sglang_backend.request_data import SGLangARRequestData
@@ -81,12 +82,18 @@ class QwenTalkerScheduler(OmniScheduler[SGLangARRequestData]):
         self.excluded_batch = None
 
     def count_usable_prefetched_chunks(self, prefetched: list[StreamItem]) -> int:
-        im_end = self.im_end_token_id
-        if im_end is None or not prefetched:
-            return len(prefetched)
+        if not prefetched:
+            return 0
         else:
             pass
         metadata = getattr(prefetched[-1], "metadata", None) or {}
+        im_end = self.im_end_token_id
+        if HISTORY_TURN_REJECTED in metadata:
+            return 0
+        elif im_end is None:
+            return len(prefetched)
+        else:
+            pass
         token_id = metadata.get("token_id")
         if token_id is not None and int(token_id) == int(im_end):
             return len(prefetched) - 1
