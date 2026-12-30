@@ -3,6 +3,7 @@
 
 import asyncio
 import logging
+import math
 import os
 import signal
 import subprocess
@@ -282,6 +283,13 @@ class ServiceProcesses:
             return
         else:
             pass
+        ready_timeout = float(
+            os.environ.get("SGLANG_OMNI_STARTUP_TIMEOUT", str(READY_TIMEOUT_S))
+        )
+        if not math.isfinite(ready_timeout) or ready_timeout <= 0:
+            raise ValueError("SGLANG_OMNI_STARTUP_TIMEOUT must be positive and finite")
+        else:
+            pass
         environment = self.service_environment(service)
         visibility_variable = (
             "ZE_AFFINITY_MASK"
@@ -297,7 +305,7 @@ class ServiceProcesses:
             start_new_session=True,
         )
         self.started.append((service, process))
-        deadline = time.monotonic() + READY_TIMEOUT_S
+        deadline = time.monotonic() + ready_timeout
         while True:
             ready = await asyncio.to_thread(is_serving, service.port)
             if process.poll() is not None:
@@ -312,7 +320,7 @@ class ServiceProcesses:
                 pass
             if time.monotonic() >= deadline:
                 raise TimeoutError(
-                    f"service {service.name!r} did not answer on :{service.port} within {READY_TIMEOUT_S:g} s"
+                    f"service {service.name!r} did not answer on :{service.port} within {ready_timeout:g} s"
                 )
             else:
                 await asyncio.sleep(POLL_INTERVAL_S)

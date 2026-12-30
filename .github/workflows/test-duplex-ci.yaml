@@ -351,6 +351,8 @@ jobs:
           FDX_CASCADE_PLAYBACK: ${{ inputs.cascade_fdx_playback }}
           FDX_CASCADE_RUN_NAME: ci-${{ github.run_id }}-${{ github.run_attempt }}
           FDX_CASCADE_CONCURRENCY: "8"
+          # Cold Inkling graph capture can outlive the default ten-minute service deadline.
+          SGLANG_OMNI_STARTUP_TIMEOUT: "1500"
           HF_ENDPOINT: https://huggingface.co
           TORCHINDUCTOR_CACHE_DIR: ${{ env.OMNI_CI_HOME }}/fdx-cascade-cache/torchinductor
 

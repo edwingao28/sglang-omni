@@ -765,6 +765,8 @@ async def test_service_processes_records_and_logs_sequential_startup_timings(
         fake_service("fresh", 9601, env={"CUDA_VISIBLE_DEVICES": "1"}),
     ]
     poll_counts = {9600: 0, 9601: 0}
+    # A cold chat service can still be compiling graphs after ten minutes.
+    monkeypatch.setenv("SGLANG_OMNI_STARTUP_TIMEOUT", "1500")
     current_seconds = [10.0]
 
     def probe_port(port: int) -> bool:
@@ -776,7 +778,7 @@ async def test_service_processes_records_and_logs_sequential_startup_timings(
             if poll_counts[port] == 1:
                 return False
             elif poll_counts[port] == 2:
-                current_seconds[0] += 5.0
+                current_seconds[0] += 605.0
                 return False
             else:
                 current_seconds[0] += 7.5
@@ -809,18 +811,19 @@ async def test_service_processes_records_and_logs_sequential_startup_timings(
     assert startup_timings["reused"].elapsed_seconds == pytest.approx(0.4)
     assert startup_timings["fresh"].status == "started"
     assert startup_timings["fresh"].port == 9601
-    assert startup_timings["fresh"].elapsed_seconds == pytest.approx(12.5)
-    assert startup_elapsed_seconds == pytest.approx(12.9)
+    assert startup_timings["fresh"].elapsed_seconds == pytest.approx(612.5)
+    assert startup_elapsed_seconds == pytest.approx(612.9)
     messages = [record.getMessage() for record in caplog.records]
     assert any(
         "service 'reused' already serving on :9600 in 0.40 s" in message
         for message in messages
     ), "reused service log includes readiness duration"
     assert any(
-        "service 'fresh' serving on :9601 in 12.50 s" in message for message in messages
+        "service 'fresh' serving on :9601 in 612.50 s" in message
+        for message in messages
     ), "started service log includes readiness duration"
     assert any(
-        "services startup summary (policy=sequential, total=12.90 s): reused=0.40 s (reused), fresh=12.50 s"
+        "services startup summary (policy=sequential, total=612.90 s): reused=0.40 s (reused), fresh=612.50 s"
         in message
         for message in messages
     ), "summary log includes total and per-service sequential breakdown"
