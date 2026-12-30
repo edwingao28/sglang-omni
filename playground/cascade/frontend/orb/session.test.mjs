@@ -434,6 +434,8 @@ test("a server stop closes only its reply's transcript and leaves the playback c
   session.handle({ type: "response.output_audio_transcript.delta", response_id: "reply", delta: "Kept" });
   session.handle({ type: "sglang.output.stop", response_id: "reply" });
   session.handle({ type: "response.output_audio_transcript.delta", response_id: "reply", delta: " stale" });
+  session.handle({ type: "sglang.response.screen", response_id: "reply", text: "Late card" });
+  assert.equal(session.screen.text, "");
   session.played("reply", 125, true);
   assert.equal(session.reply("reply").playedMs, 125);
   assert.equal(session.transcript, "Kept");
