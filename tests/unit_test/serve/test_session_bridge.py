@@ -631,11 +631,26 @@ async def test_a_truncate_names_the_turn_of_its_item():
     h = Harness()
     await h.open()
     h.client.control(TURN_STARTED, turn=3)
+    h.client.emit(TEXT, TEXT_DELTA, {"text": "One two. More."}, turn=3)
     h.client.control(TURN_INTERRUPTED, turn=3)
     h.client.control(TURN_STARTED, turn=5)
+    h.client.emit(TEXT, TEXT_DELTA, {"text": "Next."}, turn=5)
     await settle()
     await h.bridge.truncate("item_0", 400.0)
     await h.bridge.truncate("item_1", 200.0)
+    h.client.control(REPLY_HEARD, turn=3, text_end=8)
+    h.client.control(REPLY_HEARD, turn=5, text_end=2)
+    h.client.control(TURN_DONE, turn=5)
+    h.client.control(REPLY_HEARD, turn=3, text_end=9)
+    h.client.control(REPLY_HEARD, turn=5, text_end=4)
+    h.client.control(TURN_STARTED, turn=7)
+    h.client.control(REPLY_HEARD, turn=3, text_end=10)
+    await settle()
+    assert [event for event in h.published if isinstance(event, ResponseHeard)] == [
+        ResponseHeard("resp_0", "item_0", 8),
+        ResponseHeard("resp_0", "item_0", 9),
+        ResponseHeard("resp_1", "item_1", 4),
+    ]
     with pytest.raises(ProtocolError, match="not found") as error:
         await h.bridge.truncate("item_7", 100.0)
     assert error.value.code == "item_not_found"

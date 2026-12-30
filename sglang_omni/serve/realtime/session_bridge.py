@@ -278,8 +278,10 @@ class SessionBridge(InteractionAdapter):
         self.response_id: str | None = None
         self.response_item_id = ""
         self.response_turn: int | None = None
-        # note (Haoling Pu): a truncate still cuts the last ended response until the next reply starts.
         self.ended_response: tuple[int | None, str, str, ResponseStatus] | None = None
+        # note (wenyao): Graph delivery can start a new reply before the client reports how much of the preceding one played.
+        self.previous_response: tuple[int | None, str, str] | None = None
+        self.truncated_items: set[str] = set()
         # note (luojiaxuan): The turn of every reply item, so a client truncate reaches the reply it names.
         self.item_turns: dict[str, int | None] = {}
         self.response_text = ""
@@ -429,10 +431,21 @@ class SessionBridge(InteractionAdapter):
 
     async def truncate(self, item_id: str, audio_end_ms: float) -> None:
         if item_id in self.item_turns:
+            turn = self.item_turns[item_id]
             await self.append_control(
-                {"type": TRUNCATE, "t_ms": audio_end_ms},
-                turn=self.item_turns[item_id],
+                {"type": TRUNCATE, "t_ms": audio_end_ms}, turn=turn
             )
+            if turn is not None:
+                self.truncated_items.add(item_id)
+                self.truncated_items.intersection_update(
+                    (
+                        self.response_item_id,
+                        self.ended_response[2] if self.ended_response else "",
+                        self.previous_response[2] if self.previous_response else "",
+                    )
+                )
+            else:
+                pass
         else:
             raise ProtocolError(
                 "item_not_found", f"assistant item {item_id!r} was not found", "item_id"
@@ -711,9 +724,16 @@ class SessionBridge(InteractionAdapter):
     def on_heard(self, output: OutputChunk) -> list[OutputEvent]:
         if self.ended_response is not None and output.turn == self.ended_response[0]:
             _, response_id, item_id, _ = self.ended_response
-            return [ResponseHeard(response_id, item_id, output.payload["text_end"])]
+        elif (
+            self.previous_response is not None
+            and output.turn == self.previous_response[0]
+            and self.previous_response[2] in self.truncated_items
+            and self.turn_responses.get(output.turn) == self.previous_response[1]
+        ):
+            _, response_id, item_id = self.previous_response
         else:
             return []
+        return [ResponseHeard(response_id, item_id, output.payload["text_end"])]
 
     def on_screen(self, output: OutputChunk) -> list[OutputEvent]:
         target = self.report_target(output.turn, allow_completed=True)
@@ -735,7 +755,11 @@ class SessionBridge(InteractionAdapter):
         return []
 
     def on_turn_started(self, output: OutputChunk) -> list[OutputEvent]:
-        self.ended_response = None
+        if self.ended_response is not None:
+            self.previous_response = self.ended_response[:3]
+            self.ended_response = None
+        else:
+            pass
         return self.start_response(output.turn)
 
     def finish_response(
