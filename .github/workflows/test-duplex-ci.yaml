@@ -359,6 +359,7 @@ jobs:
         uses: ./.github/actions/omni-post-stage
         with:
           stage-label: fdx cascaded calibration
+          artifact-if-no-files-found: error
           artifact-upload-name: fdx-cascaded-results-attempt-${{ github.run_attempt }}
           artifact-upload-path: |
             ${{ env.OMNI_CI_HOME }}/fdx-cascade/receipts/ci-${{ github.run_id }}-${{ github.run_attempt }}/*.json

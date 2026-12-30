@@ -3,13 +3,26 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+from unittest.mock import patch
+
 import pytest
 
 from benchmarks.duplex.fdx.contrast_sets import NEGATIVES, ScoreRecord, contrast_summary
 from benchmarks.duplex.fdx.items import Item
 from tests.utils import MetricCheckCollector
-from tests.utils.fdx_cascade_ci import validate_calibration_items
-from tests.utils.fdx_ci import SESSIONS, TAU_S, check_outcomes, collect_outcomes
+from tests.utils.fdx_cascade_ci import (
+    run_cascade_fdx_ci,
+    validate_calibration_items,
+    validate_calibration_sessions,
+)
+from tests.utils.fdx_ci import (
+    REPEATS,
+    SESSIONS,
+    TAU_S,
+    check_outcomes,
+    collect_outcomes,
+)
 
 VERSIONS = ("interrupt", *NEGATIVES, "no_u2")
 
@@ -95,7 +108,7 @@ def test_the_negatives_are_not_gated() -> None:
     assert len(failures) == 1 and "nobody talking" in failures[0]
 
 
-def test_cascade_calibration_rejects_an_incomplete_contrast_set(tmp_path) -> None:
+def test_cascade_calibration_rejects_an_incomplete_contrast_set(tmp_path: Path) -> None:
     """A missing version in the pinned dataset must fail before model startup."""
     audio_path = tmp_path / "sample.wav"
     audio_path.touch()
@@ -114,3 +127,33 @@ def test_cascade_calibration_rejects_an_incomplete_contrast_set(tmp_path) -> Non
     validate_calibration_items(items)
     with pytest.raises(ValueError, match="complete five-version"):
         validate_calibration_items(items[1:])
+
+
+def test_cascade_round_must_be_fresh(tmp_path: Path) -> None:
+    old_run = tmp_path / "runs" / "previous"
+    old_run.mkdir(parents=True)
+    with patch(
+        "tests.utils.fdx_cascade_ci.snapshot_download", side_effect=AssertionError
+    ):
+        with pytest.raises(FileExistsError, match="new Cascade FDX run name"):
+            run_cascade_fdx_ci(tmp_path, "priority", "previous", 8)
+
+
+def test_cascade_round_checks_completed_attempts_by_item_and_repeat(
+    tmp_path: Path,
+) -> None:
+    sample = Item(id="prompt", u1=tmp_path / "u1", u2=tmp_path / "u2", t_ms=500)
+    records = [
+        dict(id=sample.id, repeat=repeat, status="ok")
+        for repeat in range(1, REPEATS + 1)
+    ]
+    records[0]["status"] = "untriggered"
+    warmup = [dict(status="ok")]
+    validate_calibration_sessions([sample], records, warmup)
+    with pytest.raises(ValueError, match="exactly once"):
+        validate_calibration_sessions([sample], records[:-1] + [records[0]], warmup)
+    with pytest.raises(ValueError, match="completed warmup"):
+        validate_calibration_sessions([sample], records, [dict(status="error")])
+    records[-1]["status"] = "error"
+    with pytest.raises(ValueError, match="failed sessions"):
+        validate_calibration_sessions([sample], records, warmup)

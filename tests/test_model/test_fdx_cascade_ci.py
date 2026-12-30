@@ -18,7 +18,7 @@ def test_cascade_fdx_calibration() -> None:
     """Keep the observed interruption, false-stop and coverage counts for calibration."""
     fdx_work = Path(os.environ["OMNI_CI_HOME"]) / "fdx-cascade"
     playback = os.environ["FDX_CASCADE_PLAYBACK"]
-    run_name = os.environ.get("FDX_CASCADE_RUN_NAME", "ci")
+    run_name = os.environ["FDX_CASCADE_RUN_NAME"]
     concurrency = int(os.environ.get("FDX_CASCADE_CONCURRENCY", "8"))
     report = run_cascade_fdx_ci(fdx_work, playback, run_name, concurrency)
     outcomes = collect_outcomes(report)

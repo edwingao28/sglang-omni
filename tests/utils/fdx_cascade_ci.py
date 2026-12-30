@@ -48,6 +48,24 @@ def validate_calibration_items(items: list[Item]) -> None:
         pass
 
 
+def validate_calibration_sessions(
+    items: list[Item], versions: list[ScoreRecord], warmup: list[ScoreRecord]
+) -> None:
+    """A short reply can miss the interjection, but a failed request is not a measurement."""
+    expected = Counter(
+        (item.id, repeat) for item in items for repeat in range(1, REPEATS + 1)
+    )
+    observed = Counter((record["id"], record["repeat"]) for record in versions)
+    if observed != expected:
+        raise ValueError("Cascade FDX needs each planned item and repeat exactly once")
+    elif len(warmup) != 1 or warmup[0]["status"] not in {"ok", "untriggered"}:
+        raise ValueError("Cascade FDX needs one completed warmup")
+    elif any(record["status"] not in {"ok", "untriggered"} for record in versions):
+        raise ValueError("Cascade FDX has failed sessions; inspect results.jsonl")
+    else:
+        pass
+
+
 def run_cascade_fdx_ci(
     fdx_work: Path, playback: str, run_name: str, concurrency: int
 ) -> ScoreRecord:
@@ -63,14 +81,21 @@ def run_cascade_fdx_ci(
     else:
         pass
 
+    run_dir = fdx_work / "runs" / run_name
+    receipt_dir = fdx_work / "receipts" / run_name
+    if run_dir.exists():
+        raise FileExistsError(
+            f"Choose a new Cascade FDX run name: {run_dir} already exists"
+        )
+    else:
+        receipt_dir.mkdir(parents=True)
+
     items_dir = Path(
         snapshot_download(ITEMS_REPO, repo_type="dataset", revision=ITEMS_REVISION)
     )
     items_path = items_dir / "items.jsonl"
     items = load_items(items_path)
     validate_calibration_items(items)
-    receipt_dir = fdx_work / "receipts" / run_name
-    receipt_dir.mkdir(parents=True, exist_ok=True)
     audio_sha256 = {
         f"{item.id}:{field_name}": hashlib.sha256(audio_path.read_bytes()).hexdigest()
         for item in items
@@ -85,10 +110,7 @@ def run_cascade_fdx_ci(
         repeats=REPEATS,
     )
     dataset_receipt = receipt_dir / "dataset.json"
-    if dataset_receipt.exists() and json.loads(dataset_receipt.read_text()) != dataset:
-        raise ValueError("Cascade FDX dataset changed within the calibration work")
-    else:
-        dataset_receipt.write_text(json.dumps(dataset, indent=2) + "\n")
+    dataset_receipt.write_text(json.dumps(dataset, indent=2) + "\n")
 
     with patch.dict(
         os.environ, {"FDB_WORK": str(fdx_work.parent / "fdb"), "ENGINE": "cascade"}
@@ -119,18 +141,9 @@ def run_cascade_fdx_ci(
             launch_config_sha256=hashlib.sha256(launch_config.read_bytes()).hexdigest(),
         )
         model_receipt_path = receipt_dir / "models.json"
-        if (
-            model_receipt_path.exists()
-            and json.loads(model_receipt_path.read_text()) != model_receipt
-        ):
-            raise ValueError(
-                "Cascade FDX model setup changed within the calibration work"
-            )
-        else:
-            model_receipt_path.write_text(json.dumps(model_receipt, indent=2) + "\n")
+        model_receipt_path.write_text(json.dumps(model_receipt, indent=2) + "\n")
         setup_aligner_venv(settings)
         setup_inkling_venv(settings)
-        run_dir = fdx_work / "runs" / run_name
         fdx = [sys.executable, "-m", "benchmarks.duplex.fdx"]
         with model_server(settings, receipt_dir / "server.log"):
             subprocess.run(
@@ -176,7 +189,6 @@ def run_cascade_fdx_ci(
             check=True,
         )
     report: ScoreRecord = json.loads((run_dir / "score.json").read_text())
-    if len(report["versions"]) != len(items) * REPEATS:
-        raise ValueError("Cascade FDX run did not record every planned session")
-    else:
-        return report
+    manifest = json.loads((run_dir / "run.json").read_text())
+    validate_calibration_sessions(items, report["versions"], manifest["warmup"])
+    return report
