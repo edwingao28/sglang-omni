@@ -33,11 +33,10 @@ function emptyArguments(raw) {
 }
 
 export class LookupSession {
-  constructor(session, request, show = () => {}, language = "en") {
+  constructor(session, request, show = () => {}) {
     this.session = session;
     this.request = request;
     this.show = show;
-    this.language = language;
     this.response = null;
     this.context = null;
     this.seen = new Set();
@@ -107,7 +106,8 @@ export class LookupSession {
     this.pending.set(event.call_id, controller);
     this.show({ status: "checking", say: "Checking…" });
     const context = this.context;
-    this.request({ text: text.trim(), language: this.language, context }, controller.signal)
+    // Let the lookup service follow the spoken question, independent of the page language.
+    this.request({ text: text.trim(), context }, controller.signal)
       .then((answer) => {
         if (!this.session || this.pending.get(event.call_id) !== controller) return;
         this.pending.delete(event.call_id);
@@ -205,8 +205,6 @@ export function mountPublicTools() {
     event.preventDefault();
     controller.run(question.value, document.documentElement.lang.startsWith("zh") ? "zh" : "en");
   });
-  controller.beginVoice = (session) => new LookupSession(
-    session, requestLookup, show, document.documentElement.lang.startsWith("zh") ? "zh" : "en"
-  );
+  controller.beginVoice = (session) => new LookupSession(session, requestLookup, show);
   return controller;
 }

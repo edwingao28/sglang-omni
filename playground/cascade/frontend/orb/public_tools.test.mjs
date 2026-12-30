@@ -54,11 +54,11 @@ test("voice lookups use only the attached final question and stay in their call"
   });
   lookup.handle({ type: "response.created", response: { id: "first" } });
   const call = { type: "response.function_call_arguments.done", response_id: "first",
-    call_id: "a", name: "public_lookup", arguments: "{}", sglang: { user_text: "6 times 7" } };
+    call_id: "a", name: "public_lookup", arguments: "{}", sglang: { user_text: "六乘以七" } };
   lookup.handle(call);
   lookup.handle(call);
   await Promise.resolve();
-  assert.deepEqual(requests.map(({ text }) => text), ["6 times 7"]);
+  assert.deepEqual(requests, [{ text: "六乘以七", context: null }]);
   assert.equal(sent.length, 1);
   assert.equal(JSON.parse(sent[0].item.output).summary, "42");
   lookup.handle({ type: "response.created", response: { id: "second" } });
