@@ -327,6 +327,7 @@ class DialogConfig(ComponentConfig):
     max_history_chars: int = Field(default=MAX_HISTORY_CHARS, gt=0)
     max_text_chars: int = Field(default=16000, gt=0)
     speech_tool: str | None = None
+    fit_history: bool = False
     max_inferences_per_utterance: int = Field(default=4, gt=0)
 
 
@@ -1209,7 +1210,9 @@ class Dialog(StreamComponent):
         ]
         empty_reply_index = (
             len(history) - 2
-            if history[-2].role == "assistant" and not history[-2].content
+            if history[-2].role == "assistant"
+            and not history[-2].content
+            and not history[-2].tool_calls
             else None
         )
         if empty_reply_index is not None:
@@ -1272,6 +1275,83 @@ class Dialog(StreamComponent):
         else:
             return None
 
+    def fit_next_history(self, text: str) -> tuple[list[ChatMessage], set[int]] | None:
+        """Evict only complete old user turns, keeping live replies and call pairs."""
+        limit = self.config.max_history_chars - self.config.max_text_chars
+        starts = [
+            index
+            for index, message in enumerate(self.messages)
+            if message.role == "user"
+        ]
+        groups = [
+            (
+                start,
+                starts[number + 1] if number + 1 < len(starts) else len(self.messages),
+            )
+            for number, start in enumerate(starts)
+        ]
+        protected = {
+            index
+            for index in (
+                self.truncatable[1] if self.truncatable else None,
+                self.speech.entry_index if self.speech else None,
+            )
+            if index is not None
+        }
+        removed: set[int] = set()
+
+        def candidate() -> tuple[list[ChatMessage], int]:
+            retained = [
+                message
+                for index, message in enumerate(self.messages)
+                if index not in removed
+            ]
+            history = [*retained, ChatMessage(role="user", content=text)]
+            if (
+                history[-2].role == "assistant"
+                and not history[-2].content
+                and not history[-2].tool_calls
+            ):
+                history = joined_around(history, len(history) - 2)
+            else:
+                pass
+            return retained, sum(message_chars(message) for message in history)
+
+        retained, total = candidate()
+        for start, end in groups[:-1]:
+            if total <= limit:
+                break
+            else:
+                pass
+            entries = self.messages[start:end]
+            calls = {call.id for entry in entries for call in entry.tool_calls or ()}
+            results = {entry.tool_call_id for entry in entries if entry.role == "tool"}
+            if calls - results or any(start <= index < end for index in protected):
+                continue
+            else:
+                pass
+            removed.update(range(start, end))
+            retained, total = candidate()
+        return (retained, removed) if total <= limit else None
+
+    def apply_history_fit(self, retained: list[ChatMessage], removed: set[int]) -> None:
+        """Rebase the indices of replies that can still be cut after old turns leave."""
+        if not removed:
+            return
+        else:
+            pass
+        if self.truncatable is not None:
+            turn, index = self.truncatable
+            self.truncatable = (turn, index - sum(old < index for old in removed))
+        else:
+            pass
+        if self.speech is not None:
+            index = self.speech.entry_index
+            self.speech.entry_index = index - sum(old < index for old in removed)
+        else:
+            pass
+        self.messages = retained
+
     def prefetch_withdrawal(self, turn: int) -> list[TimedChunk]:
         return (
             [early_transcript_withdrawn_chunk()] if self.prefetched_turn == turn else []
@@ -1286,43 +1366,65 @@ class Dialog(StreamComponent):
         *,
         origin_group_id: int | None = None,
     ) -> list[TimedChunk]:
-        refusal = self.refusal(text)
+        fit = None
+        refusal = self.refusal(text) if not self.config.fit_history else None
         if not text:
             return [
                 control_chunk(TURN_EMPTY, turn=turn),
                 *self.prefetch_withdrawal(turn),
             ]
+        elif self.config.fit_history:
+            if len(text) > self.config.max_text_chars:
+                return [
+                    control_chunk(TURN_EMPTY, turn=turn, reason="max_text_chars"),
+                    *self.prefetch_withdrawal(turn),
+                ]
+            else:
+                pass
+            fit = self.fit_next_history(text)
+            if fit is None:
+                return [
+                    control_chunk(TURN_EMPTY, turn=turn, reason="max_history_chars"),
+                    *self.prefetch_withdrawal(turn),
+                ]
+            else:
+                pass
         elif refusal is not None:
             raise ValueError(refusal)
         else:
-            utterance = self.utterance_prompt(
-                turn, text, language, image_url, origin_group_id=origin_group_id
-            )
-            self.messages.append(
-                ChatMessage(role="user", content=text, image_url=image_url)
-            )
-            if utterance.empty_reply_index is not None:
-                self.join_around(utterance.empty_reply_index)
-            else:
-                pass
-            self.messages = [*without_images(self.messages[:-1]), self.messages[-1]]
-            self.language = utterance.remembered_language
-            self.has_new_instructions = False
-            self.reply = []
-            self.reply_style_starts = []
-            self.reply_turn = turn
-            self.reply_origin_group_id = origin_group_id
-            self.announced_turn = turn
-            self.progress = []
-            self.should_follow_up = False
-            self.inference_count = 1
-            self.text_reader = None
-            fields = (
-                {}
-                if origin_group_id is None
-                else {TENTATIVE_BARGE_IN_ORIGIN_GROUP_ID: origin_group_id}
-            )
-            return [
-                control_chunk(TURN_STARTED, turn=turn, **fields),
-                utterance.messages_chunk,
-            ]
+            pass
+        if fit is not None:
+            self.apply_history_fit(*fit)
+        else:
+            pass
+        utterance = self.utterance_prompt(
+            turn, text, language, image_url, origin_group_id=origin_group_id
+        )
+        self.messages.append(
+            ChatMessage(role="user", content=text, image_url=image_url)
+        )
+        if utterance.empty_reply_index is not None:
+            self.join_around(utterance.empty_reply_index)
+        else:
+            pass
+        self.messages = [*without_images(self.messages[:-1]), self.messages[-1]]
+        self.language = utterance.remembered_language
+        self.has_new_instructions = False
+        self.reply = []
+        self.reply_style_starts = []
+        self.reply_turn = turn
+        self.reply_origin_group_id = origin_group_id
+        self.announced_turn = turn
+        self.progress = []
+        self.should_follow_up = False
+        self.inference_count = 1
+        self.text_reader = None
+        fields = (
+            {}
+            if origin_group_id is None
+            else {TENTATIVE_BARGE_IN_ORIGIN_GROUP_ID: origin_group_id}
+        )
+        return [
+            control_chunk(TURN_STARTED, turn=turn, **fields),
+            utterance.messages_chunk,
+        ]

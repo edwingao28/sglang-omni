@@ -654,6 +654,36 @@ async def test_the_arguments_of_past_speeches_count_toward_the_history_bound():
 
 
 @pytest.mark.asyncio
+async def test_fitted_history_removes_complete_speech_turns_without_orphan_results():
+    dialog = speech_dialog(fit_history=True, max_history_chars=420, max_text_chars=100)
+    inputs: list[object] = []
+    for index in range(1, 5):
+        inputs += [
+            transcript_chunk(f"question {index}", True),
+            speech_call("word " * 12, f"call_{index}", index),
+            control_chunk(TURN_DONE, turn=index),
+        ]
+    await drain(dialog, inputs)
+    kept = dialog.messages
+    assert "question 1" not in [message.content for message in kept]
+    assert "question 4" in [message.content for message in kept]
+    calls = {call.id for message in kept for call in message.tool_calls or ()}
+    results = {message.tool_call_id for message in kept if message.role == "tool"}
+    assert results <= calls
+
+
+@pytest.mark.asyncio
+async def test_fitted_history_rejects_one_large_turn_and_accepts_a_short_retry():
+    dialog = speech_dialog(fit_history=True, max_history_chars=200, max_text_chars=30)
+    outputs = await drain(
+        dialog,
+        [transcript_chunk("x" * 31, True), transcript_chunk("short", True)],
+    )
+    assert (TURN_EMPTY, 1) in turn_events(outputs)
+    assert dialog.messages[-1].content == "short"
+
+
+@pytest.mark.asyncio
 async def test_only_a_cut_speech_adds_a_note_to_the_prompt_the_client_set():
     dialog = speech_dialog(system_prompt="Be terse.")
     outputs = await drain(
