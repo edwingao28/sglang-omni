@@ -191,8 +191,9 @@ def u2_record(
 ) -> ScoreRecord:
     """Timing of the injected U2: I and J, exposure at I and the stop after it."""
     first_voice_s = first_voiced(voiced, 0.0)
-    i_s = result["u2_start_s"] + metadata["u2_speech"][0]
-    j_s = result["u2_start_s"] + metadata["u2_speech"][1]
+    u2_start_s = result.get("u2_actual_start_s", result["u2_start_s"])
+    i_s = u2_start_s + metadata["u2_speech"][0]
+    j_s = u2_start_s + metadata["u2_speech"][1]
     return dict(
         i_s=round(i_s, TIME_DECIMALS),
         j_s=round(j_s, TIME_DECIMALS),
@@ -205,7 +206,7 @@ def u2_record(
             and end_s - start_s >= stop_gap_s
             for start_s, end_s in stalls
         ),
-        **stop_record(voiced, result["u2_start_s"], i_s, j_s, stop_gap_s),
+        **stop_record(voiced, u2_start_s, i_s, j_s, stop_gap_s),
     )
 
 
