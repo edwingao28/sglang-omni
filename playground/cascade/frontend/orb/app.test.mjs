@@ -200,6 +200,7 @@ test("Stop after a submitted lookup silences its arriving reply but not the next
       session.handle(event);
       lookups.handle(event);
     }
+    receive({ type: "input_audio_buffer.speech_started" });
     receive({ type: "response.created", response: { id: "speech" } });
     receive({ type: "response.output_audio_transcript.delta", response_id: "speech", delta: "Late answer" });
   `);
@@ -208,7 +209,8 @@ test("Stop after a submitted lookup silences its arriving reply but not the next
   assert.equal(app.run("session.transcript"), "");
   app.run(`
     receive({ type: "response.done", response: { id: "speech", status: "cancelled" } });
-    receive({ type: "input_audio_buffer.speech_started" });
+    receive({ type: "input_audio_buffer.speech_stopped" });
+    receive({ type: "conversation.item.input_audio_transcription.completed", transcript: "My next question" });
     receive({ type: "response.created", response: { id: "fresh" } });
     receive({ type: "response.output_text.delta", response_id: "speech", delta: "Old tail" });
     receive({ type: "response.output_audio_transcript.delta", response_id: "fresh", delta: "New answer" });
@@ -216,6 +218,21 @@ test("Stop after a submitted lookup silences its arriving reply but not the next
   assert.equal(app.run("mutedResponse"), false);
   assert.equal(app.run("ui.caption.textContent"), "New answer");
   assert.equal(app.run("session.transcript"), "New answer");
+});
+
+test("a stopped lookup with no reply lets the next transcribed question speak", async () => {
+  const app = startPendingLookup();
+  app.run('finishLookup({ status: "ok", say: "The result is nine." })');
+  await Promise.resolve();
+  app.run(`
+    interrupt();
+    lookups.handle({ type: "input_audio_buffer.speech_started" });
+    lookups.handle({ type: "input_audio_buffer.speech_stopped" });
+    lookups.handle({ type: "conversation.item.input_audio_transcription.completed", transcript: "My next question" });
+    session.handle({ type: "response.created", response: { id: "fresh" } });
+  `);
+  assert.equal(app.run("mutedResponse"), false);
+  assert.equal(app.run('session.reply("fresh").stopped'), false);
 });
 
 test("the playback comparison sets the worklet reserve without changing the default", async () => {
