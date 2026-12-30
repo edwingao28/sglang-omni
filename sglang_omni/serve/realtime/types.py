@@ -96,6 +96,7 @@ class RuntimeLimits:
     cleanup_timeout_s: float = 30
     session_update_timeout_s: float = DEFAULT_SESSION_UPDATE_TIMEOUT_S
     idle_timeout_s: float = DEFAULT_IDLE_TIMEOUT_S
+    max_output_events: int = 4096
 
     def __post_init__(self) -> None:
         if any(

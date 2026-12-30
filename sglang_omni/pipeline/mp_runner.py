@@ -22,6 +22,7 @@ from sglang_omni.config.placement import (
     validate_gpu_capacity,
 )
 from sglang_omni.config.runtime import (
+    merge_stage_factory_kwargs,
     requires_factory_gpu_id,
     resolve_stage_factory_arg_defaults,
     resolve_stage_factory_kwargs,
@@ -814,6 +815,21 @@ class MultiProcessPipelineRunner:
                 self.config,
                 logical_process_plan=prep.logical_process_plan,
             )
+            session_stage_capacities: dict[str, int] = {}
+            for stage in prep.stages_cfg:
+                factory_kwargs = merge_stage_factory_kwargs(
+                    resolve_stage_factory_kwargs(stage, self.config),
+                    resolve_stage_typed_kwargs(stage),
+                )
+                max_open_sessions = factory_kwargs.get("max_open_sessions")
+                if isinstance(max_open_sessions, int) and max_open_sessions > 0:
+                    session_stage_capacities[stage.name] = max_open_sessions
+                elif max_open_sessions is not None:
+                    raise ValueError(
+                        f"Stage {stage.name!r} max_open_sessions must be positive"
+                    )
+                else:
+                    pass
             stream_delivery = self.config.stream_delivery
             self._coordinator = Coordinator(  # noqa: leading-underscore  # upstream spelling, or the public name is already taken
                 completion_endpoint=prep.endpoints["completion"],
@@ -823,6 +839,7 @@ class MultiProcessPipelineRunner:
                 terminal_stages_resolver=terminal_stages_resolver,
                 replica_topology=prep.replica_topology,
                 logical_process_plan=prep.logical_process_plan,
+                session_stage_capacities=session_stage_capacities,
                 max_in_flight=max_in_flight,
                 max_total_backlog_bytes=stream_delivery.max_total_backlog_bytes,
                 session_route=(

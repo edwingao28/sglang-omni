@@ -175,7 +175,10 @@ class OutputBuffer:
 
     def enqueue(self, envelope: Envelope) -> None:
         size_bytes = envelope_size_bytes(envelope)
-        if self.queued_bytes + size_bytes > self.limits.max_output_bytes:
+        if (
+            self.queued_bytes + size_bytes > self.limits.max_output_bytes
+            or len(self.queued_envelopes) >= self.limits.max_output_events
+        ):
             raise OutputBudgetError()
         else:
             pass

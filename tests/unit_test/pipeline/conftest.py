@@ -38,6 +38,8 @@ async def reuse_pipeline(
             await coordinator.close_session(session.session_identity)
         coordinator.sessions.clear()
         coordinator.session_unavailable_stages.clear()
+        coordinator.session_owner_reservations.clear()
+        coordinator.session_stage_capacities.clear()
         event_log(events)
 
 

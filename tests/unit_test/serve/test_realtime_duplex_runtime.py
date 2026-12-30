@@ -1430,11 +1430,36 @@ def test_an_audio_delta_is_sized_by_its_base64_audio_and_the_envelope() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("event_type", "client_reads", "fatal_codes", "dispatch_errors"),
+    ("event_type", "client_reads", "fatal_codes", "dispatch_errors", "limits"),
     [
-        ("input_audio_buffer.append", False, ["output_budget_exhausted"], 1),
-        ("unsupported", False, ["output_budget_exhausted"], 0),
-        ("input_audio_buffer.append", True, [], 0),
+        (
+            "input_audio_buffer.append",
+            False,
+            ["output_budget_exhausted"],
+            1,
+            RuntimeLimits(max_output_bytes=3 * ENVELOPE_BYTES),
+        ),
+        (
+            "unsupported",
+            False,
+            ["output_budget_exhausted"],
+            0,
+            RuntimeLimits(max_output_bytes=3 * ENVELOPE_BYTES),
+        ),
+        (
+            "unsupported",
+            False,
+            ["output_budget_exhausted"],
+            0,
+            RuntimeLimits(max_output_events=2),
+        ),
+        (
+            "input_audio_buffer.append",
+            True,
+            [],
+            0,
+            RuntimeLimits(max_output_bytes=3 * ENVELOPE_BYTES),
+        ),
     ],
 )
 async def test_client_that_stops_reading_fails_with_the_output_budget_code(
@@ -1442,6 +1467,7 @@ async def test_client_that_stops_reading_fails_with_the_output_budget_code(
     client_reads: bool,
     fatal_codes: list[str],
     dispatch_errors: int,
+    limits: RuntimeLimits,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     caplog.set_level(logging.ERROR, logger=PROTOCOL_LOGGER_NAME)
@@ -1449,7 +1475,7 @@ async def test_client_that_stops_reading_fails_with_the_output_budget_code(
         MODEL_NAME,
         Capabilities(),
         lambda: GatedAdapter([]),
-        RuntimeLimits(max_output_bytes=3 * ENVELOPE_BYTES),
+        limits,
     )
     update = {"type": "session.update", "event_id": "update", "session": {}}
     frames = [
@@ -1574,6 +1600,24 @@ def test_output_budget_counts_outbound_events_only() -> None:
         buffer.enqueue(completed)
     assert buffer.queued_bytes == 3 * ENVELOPE_BYTES
     assert [buffer.dequeue() for _ in range(4)] == [completed] * 3 + [None]
+
+
+def test_output_budget_counts_small_events_and_keeps_close_notifications() -> None:
+    buffer = OutputBuffer(
+        RuntimeLimits(max_output_bytes=1024 * 1024, max_output_events=2)
+    )
+    completed = Envelope(event=UnitCompleted(0))
+    buffer.enqueue(completed)
+    buffer.enqueue(completed)
+    with pytest.raises(OutputBudgetError, match="outbound event budget exhausted"):
+        buffer.enqueue(completed)
+    buffer.enqueue_terminal(Failure("output_budget_exhausted", "slow receiver", True))
+    buffer.enqueue_terminal(Closed("output_budget_exhausted"))
+    assert [buffer.dequeue().event for _ in range(2)] == [
+        Failure("output_budget_exhausted", "slow receiver", True),
+        Closed("output_budget_exhausted"),
+    ]
+    assert buffer.dequeue() is None
 
 
 def test_priority_controls_hold_and_resume_the_unchanged_fifo_after_response_created() -> (

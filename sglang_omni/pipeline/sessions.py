@@ -146,6 +146,7 @@ class Session:
     stages: tuple[str, ...]
     bindings: dict[str, int]
     limits: SessionLimits
+    reserved_owners: set[str] = field(default_factory=set)
     # A node of a graph merges its sources' clocks and ends; only a client's input keeps one timeline and one EOS per modality.
     is_node: bool = False
     opened: list[str] = field(default_factory=list)
@@ -267,6 +268,8 @@ class CoordinatorSessions:
         self.is_sessions_stopping = False
         self.next_open_index = 1
         self.session_unavailable_stages: set[str] = set()
+        self.session_stage_capacities: dict[str, int] = {}
+        self.session_owner_reservations: Counter[str] = Counter()
         self.sessions: dict[str, Session] = {}
         self.graphs: dict[str, SessionGraphRuntime] = {}
         self.graph_node_associations: dict[
@@ -420,6 +423,7 @@ class CoordinatorSessions:
         limits: SessionLimits | None,
         session_id: str | None,
         is_node: bool = False,
+        reserved_route: tuple[dict[str, int], tuple[str, ...]] | None = None,
     ) -> SessionIdentity:
         """Open fixed owners in upstream order before accepting input; a client route begins at entry_stage."""
         if (
@@ -427,16 +431,32 @@ class CoordinatorSessions:
             or not self.running
             or self.fatal_error is not None
         ):
+            if reserved_route is not None:
+                self.release_session_owners(set(reserved_route[1]))
+            else:
+                pass
             raise RuntimeError(self.fatal_error or "Coordinator is not running")
         else:
             pass
         session_id = session_id or str(uuid.uuid4())
-        bindings, owners = self.resolve_route_owners(stages, session_id, is_node)
+        if reserved_route is not None and (
+            session_id in self.sessions or session_id in self.graphs
+        ):
+            self.release_session_owners(set(reserved_route[1]))
+            raise ValueError("session ID already reserved")
+        else:
+            pass
+        if reserved_route is None:
+            bindings, owners = self.resolve_route_owners(stages, session_id, is_node)
+            self.reserve_session_owners(owners)
+        else:
+            bindings, owners = reserved_route
         session = Session(
             session_identity=SessionIdentity(session_id, self.next_open_index),
             request=request,
             stages=owners,
             bindings=bindings,
+            reserved_owners=set(owners),
             limits=limits or SessionLimits(),
             is_node=is_node,
         )
@@ -483,7 +503,7 @@ class CoordinatorSessions:
     def resolve_route_owners(
         self, stages: list[str], session_id: str, is_node: bool
     ) -> tuple[dict[str, int], tuple[str, ...]]:
-        """Check a route and resolve its stages to the registered, available owners of this session's replicas."""
+        """Choose registered owners with room for every stage of this route."""
         if (
             not stages
             or (stages[0] != self.entry_stage and not is_node)
@@ -500,6 +520,51 @@ class CoordinatorSessions:
             )
             or {}
         )
+        for process in self.logical_process_plan.processes:
+            route_stages = [
+                stage
+                for stage in stages
+                if self.logical_process_plan.stage_to_process.get(stage) == process.name
+            ]
+            if not process.is_replicated or not route_stages:
+                continue
+            else:
+                pass
+            preferred_replica = bindings[route_stages[0]]
+            has_registered_replica = False
+            has_healthy_replica = False
+            for offset in range(process.num_replicas):
+                replica_id = (preferred_replica + offset) % process.num_replicas
+                candidate_owners = [
+                    self.replica_topology.resolve(stage, replica_id)
+                    for stage in route_stages
+                ]
+                if any(owner not in self.stages for owner in candidate_owners):
+                    continue
+                else:
+                    has_registered_replica = True
+                if self.session_unavailable_stages.intersection(candidate_owners):
+                    continue
+                else:
+                    has_healthy_replica = True
+                if any(
+                    self.session_owner_reservations[owner]
+                    >= self.session_stage_capacities.get(owner, math.inf)
+                    for owner in candidate_owners
+                ):
+                    continue
+                else:
+                    pass
+                for stage in process.stage_names:
+                    bindings[stage] = replica_id
+                break
+            else:
+                if has_healthy_replica:
+                    raise QueueFullError()
+                elif has_registered_replica:
+                    raise ValueError("session route contains an unavailable owner")
+                else:
+                    raise ValueError("session route contains an unregistered owner")
         owners = tuple(
             (
                 self.replica_topology.resolve(stage, bindings[stage])
@@ -514,8 +579,26 @@ class CoordinatorSessions:
             raise ValueError(
                 "session route contains an unregistered owner or unavailable owner"
             )
+        elif any(
+            self.session_owner_reservations[owner]
+            >= self.session_stage_capacities.get(owner, math.inf)
+            for owner in owners
+        ):
+            raise QueueFullError()
         else:
             return bindings, owners
+
+    def reserve_session_owners(self, owners: tuple[str, ...]) -> None:
+        self.session_owner_reservations.update(owners)
+
+    def release_session_owners(self, owners: set[str]) -> None:
+        for owner in owners:
+            assert self.session_owner_reservations[owner] > 0
+            self.session_owner_reservations[owner] -= 1
+            if self.session_owner_reservations[owner] == 0:
+                self.session_owner_reservations.pop(owner)
+            else:
+                pass
 
     async def append_session(
         self,
@@ -1018,8 +1101,11 @@ class CoordinatorSessions:
                     else {self.replica_topology.logical_name(session.stages[-1])}
                 ),
                 replica_bindings=session.bindings,
-                should_bypass_admission=is_returned_turn_end
-                or operation in ("close", "read", "reply_admission"),
+                should_bypass_admission=(
+                    is_returned_turn_end
+                    or operation in ("close", "read", "reply_admission")
+                    or (operation == "control" and should_preempt)
+                ),
             )
         except BaseException:
             self.session_stream_handlers.pop(request_id, None)
@@ -1157,6 +1243,9 @@ class CoordinatorSessions:
     def fail_session_cleanup(self, session: Session, error: BaseException) -> None:
         """A cleanup step failed: the session closes with the error and its owners stay reserved."""
         session.cleanup_error = session.error = error
+        unattempted = session.reserved_owners.difference(session.opened)
+        self.release_session_owners(unattempted)
+        session.reserved_owners.difference_update(unattempted)
         self.session_unavailable_stages.update(session.opened)
         session.is_closed = True
         session.output_wake.set()
@@ -1186,11 +1275,16 @@ class CoordinatorSessions:
             pass
         session.pending.clear()
         session.pending_count = session.pending_bytes = 0
+        unattempted = session.reserved_owners.difference(session.opened)
+        self.release_session_owners(unattempted)
+        session.reserved_owners.difference_update(unattempted)
         unconfirmed = list(session.opened)
         for owner in reversed(session.opened):
             try:
                 await self.session_operation(session, "close", owner=owner)
                 unconfirmed.pop()
+                self.release_session_owners({owner})
+                session.reserved_owners.remove(owner)
             except Exception as exc:
                 session.cleanup_error = exc
                 session.error = session.error or exc
