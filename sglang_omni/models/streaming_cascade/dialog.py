@@ -532,13 +532,15 @@ class Dialog(StreamComponent):
             self.respond_to_waiting()
 
     async def control(self, event: TimedChunk) -> None:
-        if (
-            control_type(event) == INTERRUPT
-            and self.reply is not None
-            and (event.turn is None or event.turn == self.reply_turn)
+        if control_type(event) == INTERRUPT and (
+            event.turn is None or event.turn == self.reply_turn
         ):
-            self.interrupt_reply()
-            self.respond_to_waiting()
+            self.interrupt_client_call()
+            if self.reply is not None:
+                self.interrupt_reply()
+                self.respond_to_waiting()
+            else:
+                pass
         elif control_type(event) == REPLY_PROGRESS:
             boundary = (
                 int(event.payload["text_end"]),
@@ -642,6 +644,7 @@ class Dialog(StreamComponent):
                     pass
             else:
                 self.is_user_speaking = True
+                self.interrupt_client_call()
                 if self.reply is not None:
                     self.interrupt_reply()
                 else:
@@ -913,6 +916,20 @@ class Dialog(StreamComponent):
             )
         )
         return True
+
+    def interrupt_client_call(self) -> None:
+        """Retire the lookup before a late success can speak in the gap before the next transcript."""
+        if self.reply_turn not in self.client_called_turns:
+            return
+        else:
+            pass
+        self.client_summary = None
+        self.should_follow_up = False
+        for call_id, (turn, _) in tuple(self.client_calls.items()):
+            if turn == self.reply_turn:
+                self.record_client_result(call_id, '{"status":"interrupted"}')
+            else:
+                pass
 
     def record_client_result(self, call_id: str, output: str) -> None:
         pending = self.client_calls.pop(call_id, None)

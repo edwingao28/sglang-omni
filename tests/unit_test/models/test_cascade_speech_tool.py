@@ -189,6 +189,7 @@ async def test_lookup_can_speak_the_client_summary_without_rewriting_it() -> Non
     result = control_chunk(
         CLIENT_RESULT, call_id=call.payload["call_id"], output=json.dumps(answer)
     )
+    await dialog.control(control_chunk(INTERRUPT, turn=0))
     follow_up = await drain(dialog, [result])
     assert spoken(follow_up) == [summary]
     assert not prompts(follow_up)
@@ -200,8 +201,12 @@ async def test_lookup_can_speak_the_client_summary_without_rewriting_it() -> Non
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("speak_summary", [False, True])
+@pytest.mark.parametrize(
+    "stop, speak_summary",
+    [("client", False), ("client", True), ("speech", True), ("cancel", False)],
+)
 async def test_stopped_client_lookup_does_not_prompt_a_spoken_follow_up(
+    stop: str,
     speak_summary: bool,
 ) -> None:
     dialog = speech_dialog(
@@ -219,15 +224,23 @@ async def test_stopped_client_lookup_does_not_prompt_a_spoken_follow_up(
         ],
     )
     [call] = [output for output in outputs if control_type(output) == CLIENT_CALL]
+    answer = {"status": "ok", "summary": "It is raining."}
+    if stop == "speech":
+        # A successful lookup can race the next transcript after the caller falls silent.
+        await drain(
+            dialog, [control_chunk(SPEECH_STARTED), control_chunk(SPEECH_STOPPED)]
+        )
+    elif stop == "cancel":
+        await dialog.control(control_chunk(INTERRUPT, turn=1))
+    else:
+        answer = {"status": "interrupted", "summary": "Lookup interrupted."}
     result = control_chunk(
-        CLIENT_RESULT,
-        call_id=call.payload["call_id"],
-        output=json.dumps({"status": "interrupted", "summary": "Lookup interrupted."}),
+        CLIENT_RESULT, call_id=call.payload["call_id"], output=json.dumps(answer)
     )
     outputs = await drain(dialog, [result])
     assert not prompts(outputs) and not spoken(outputs)
-    next_turn = await drain(dialog, [transcript_chunk("New question", True)])
-    assert len(prompts(next_turn)) == 1
+    [history] = prompts(await drain(dialog, [transcript_chunk("New question", True)]))
+    assert answers(history)[call.payload["call_id"]]["status"] == "interrupted"
 
 
 @pytest.mark.asyncio
