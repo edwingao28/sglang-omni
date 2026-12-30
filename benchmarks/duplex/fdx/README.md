@@ -121,3 +121,14 @@ One JSON object per line. Audio paths are relative to the items file, and all au
 ## CI
 
 `tests/test_model/test_fdx_ci.py` runs MiniCPM-o on six sets of recorded speech ([dataset](https://huggingface.co/datasets/gavinlaw/fullduplex-benchmark-ci-dev)) under the `run-native-duplex` label. The sets are there to catch regressions and are too few to compare systems. [CI Labels](../../../docs/developer_reference/ci_labels.md#duplex) describes the gates.
+
+Cascade calibration uses the same dataset pinned to revision `80feef49798d56130b362062adb6c7c57a89c6f4`. `tests/test_model/test_fdx_cascade_ci.py` launches the existing two-GPU Inkling-2-Mini deployment and records 150 scored sessions (30 items repeated five times) plus one unscored warmup. It prepares or reuses the FDB model environment but does not start a semantic judge or change the separate FDB behavior, grounded-reply, UTMOS and voice-similarity gates. Set `FDX_CASCADE_PLAYBACK` explicitly to `legacy`, `priority` or `tentative`, `FDX_CASCADE_RUN_NAME` to a new name for each independent calibration round, and `FDX_CASCADE_CONCURRENCY` from 1 through the deployment's 16-session limit. The first concurrency setting is 8 for a measured pilot, not an established 10–20 minute runtime.
+
+```bash
+OMNI_CI_HOME=/data/omni-ci/pr-N CUDA_VISIBLE_DEVICES=0,1 \
+  FDX_CASCADE_PLAYBACK=priority FDX_CASCADE_RUN_NAME=calibration-1 \
+  FDX_CASCADE_CONCURRENCY=8 \
+  pytest tests/test_model/test_fdx_cascade_ci.py -v -s -x
+```
+
+The output is under `$OMNI_CI_HOME/fdx-cascade`: `receipts/<run-name>/dataset.json` records the Hub revision and hashes of the item manifest and audio; `models.json` beside it records model snapshot revisions and the launch-config hash. Each named run under `runs/` has `run.json`, `results.jsonl`, `score.json`, `score.md` and `outcomes.json`. The score reports interruption stops, false stops for each negative and silence control, contrast accuracy and Cascade interruption/recovery latency. It is report only while playback choice, contrast-set scope and thresholds are decided from independent H100 rounds. To activate its `run-cascaded-duplex` CI job after that decision, set repository variable `FDX_CASCADE_PLAYBACK` to the chosen mode; leaving it empty skips only Cascade FDX calibration. A new CI run ID and attempt get separate result directories.

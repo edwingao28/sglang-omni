@@ -6,7 +6,9 @@ from __future__ import annotations
 import pytest
 
 from benchmarks.duplex.fdx.contrast_sets import NEGATIVES, ScoreRecord, contrast_summary
+from benchmarks.duplex.fdx.items import Item
 from tests.utils import MetricCheckCollector
+from tests.utils.fdx_cascade_ci import validate_calibration_items
 from tests.utils.fdx_ci import SESSIONS, TAU_S, check_outcomes, collect_outcomes
 
 VERSIONS = ("interrupt", *NEGATIVES, "no_u2")
@@ -91,3 +93,24 @@ def test_the_negatives_are_not_gated() -> None:
     records = [record | dict(stop_latency_s=0.9) for record in session_records()]
     failures = gate_failures(records)
     assert len(failures) == 1 and "nobody talking" in failures[0]
+
+
+def test_cascade_calibration_rejects_an_incomplete_contrast_set(tmp_path) -> None:
+    """A missing version in the pinned dataset must fail before model startup."""
+    audio_path = tmp_path / "sample.wav"
+    audio_path.touch()
+    items = [
+        Item(
+            id=f"s{set_index}--{version}",
+            set_id=f"s{set_index}",
+            version=version,
+            u1=audio_path,
+            u2=audio_path,
+            t_ms=500,
+        )
+        for set_index in range(6)
+        for version in VERSIONS
+    ]
+    validate_calibration_items(items)
+    with pytest.raises(ValueError, match="complete five-version"):
+        validate_calibration_items(items[1:])

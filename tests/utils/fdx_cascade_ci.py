@@ -1,0 +1,182 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Report-only Cascade FDX calibration on the pinned CI contrast sets."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+from collections import Counter
+from pathlib import Path
+from unittest.mock import patch
+
+from huggingface_hub import snapshot_download
+from pydantic import JsonValue
+
+from benchmarks.duplex.fdb.common import REPO_ROOT, load_settings
+from benchmarks.duplex.fdb.engines import ENGINES
+from benchmarks.duplex.fdb.servers import model_server, model_server_command
+from benchmarks.duplex.fdb.setup_assets import setup_aligner_venv, setup_inkling_venv
+from benchmarks.duplex.fdx.contrast_sets import NEGATIVES, ScoreRecord
+from benchmarks.duplex.fdx.items import Item, load_items
+from tests.utils.fdx_ci import ITEMS_REPO, ITEMS_REVISION, REPEATS, TAU_S
+
+VERSIONS = ("interrupt", *NEGATIVES, "no_u2")
+SET_COUNT = 6
+STOP_GAP_MS = 800
+
+
+def validate_calibration_items(items: list[Item]) -> None:
+    """Reject a changed or incomplete contrast set before starting the model."""
+    versions_by_set: dict[str, Counter[str]] = {}
+    for item in items:
+        versions_by_set.setdefault(item.set_id, Counter())[item.version] += 1
+        for audio_path in (item.u1, item.u2):
+            if not audio_path.is_file():
+                raise FileNotFoundError(audio_path)
+            else:
+                pass
+    expected = Counter(VERSIONS)
+    if len(versions_by_set) != SET_COUNT or any(
+        versions != expected for versions in versions_by_set.values()
+    ):
+        raise ValueError("Cascade FDX needs six complete five-version contrast sets")
+    else:
+        pass
+
+
+def run_cascade_fdx_ci(
+    fdx_work: Path, playback: str, run_name: str, concurrency: int
+) -> ScoreRecord:
+    """Start the existing Cascade deployment and write a calibration report."""
+    if playback not in {"legacy", "priority", "tentative"}:
+        raise ValueError(f"unknown Cascade playback mode: {playback}")
+    elif not re.fullmatch(r"[a-zA-Z0-9-]+", run_name):
+        raise ValueError(f"invalid Cascade FDX run name: {run_name}")
+    elif not 1 <= concurrency <= ENGINES["cascade"].max_sessions:
+        raise ValueError(
+            f"Cascade FDX concurrency must be 1-{ENGINES['cascade'].max_sessions}"
+        )
+    else:
+        pass
+
+    items_dir = Path(
+        snapshot_download(ITEMS_REPO, repo_type="dataset", revision=ITEMS_REVISION)
+    )
+    items_path = items_dir / "items.jsonl"
+    items = load_items(items_path)
+    validate_calibration_items(items)
+    receipt_dir = fdx_work / "receipts" / run_name
+    receipt_dir.mkdir(parents=True, exist_ok=True)
+    audio_sha256 = {
+        f"{item.id}:{field_name}": hashlib.sha256(audio_path.read_bytes()).hexdigest()
+        for item in items
+        for field_name, audio_path in (("u1", item.u1), ("u2", item.u2))
+    }
+    dataset: dict[str, JsonValue] = dict(
+        repository=ITEMS_REPO,
+        revision=ITEMS_REVISION,
+        items_sha256=hashlib.sha256(items_path.read_bytes()).hexdigest(),
+        audio_sha256=audio_sha256,
+        items=len(items),
+        repeats=REPEATS,
+    )
+    dataset_receipt = receipt_dir / "dataset.json"
+    if dataset_receipt.exists() and json.loads(dataset_receipt.read_text()) != dataset:
+        raise ValueError("Cascade FDX dataset changed within the calibration work")
+    else:
+        dataset_receipt.write_text(json.dumps(dataset, indent=2) + "\n")
+
+    with patch.dict(
+        os.environ, {"FDB_WORK": str(fdx_work.parent / "fdb"), "ENGINE": "cascade"}
+    ):
+        settings = load_settings("fdx-cascade")
+        if settings.model_revision != settings.engine.model_revision:
+            raise ValueError("Cascade FDX requires the pinned Inkling-2-Mini revision")
+        else:
+            pass
+        model_revisions = {
+            model_id: Path(
+                snapshot_download(
+                    model_id,
+                    revision=(
+                        settings.model_revision
+                        if model_id == settings.engine.model_id
+                        else None
+                    ),
+                )
+            ).name
+            for model_id in settings.engine.hf_model_ids
+        }
+        assert settings.engine.launch_config is not None
+        launch_config = REPO_ROOT / settings.engine.launch_config
+        model_receipt: dict[str, JsonValue] = dict(
+            model_revisions=model_revisions,
+            launch_config=str(settings.engine.launch_config),
+            launch_config_sha256=hashlib.sha256(launch_config.read_bytes()).hexdigest(),
+        )
+        model_receipt_path = receipt_dir / "models.json"
+        if (
+            model_receipt_path.exists()
+            and json.loads(model_receipt_path.read_text()) != model_receipt
+        ):
+            raise ValueError(
+                "Cascade FDX model setup changed within the calibration work"
+            )
+        else:
+            model_receipt_path.write_text(json.dumps(model_receipt, indent=2) + "\n")
+        setup_aligner_venv(settings)
+        setup_inkling_venv(settings)
+        run_dir = fdx_work / "runs" / run_name
+        fdx = [sys.executable, "-m", "benchmarks.duplex.fdx"]
+        with model_server(settings, receipt_dir / "server.log"):
+            subprocess.run(
+                [
+                    *fdx,
+                    "run",
+                    "--items",
+                    str(items_path),
+                    "--endpoint",
+                    settings.realtime_url,
+                    "--profile",
+                    "cascade",
+                    "--cascade-playback",
+                    playback,
+                    "--served-config",
+                    json.dumps(
+                        dict(command=model_server_command(settings), **model_receipt)
+                    ),
+                    "--repeat",
+                    str(REPEATS),
+                    "--warmup",
+                    "1",
+                    "--concurrency",
+                    str(concurrency),
+                    "--output",
+                    str(run_dir),
+                ],
+                check=True,
+            )
+        subprocess.run(
+            [
+                *fdx,
+                "score",
+                "--run",
+                str(run_dir),
+                "--tau",
+                str(TAU_S),
+                "--stop-gap-ms",
+                str(STOP_GAP_MS),
+                "--draws",
+                "0",
+            ],
+            check=True,
+        )
+    report: ScoreRecord = json.loads((run_dir / "score.json").read_text())
+    if len(report["versions"]) != len(items) * REPEATS:
+        raise ValueError("Cascade FDX run did not record every planned session")
+    else:
+        return report
