@@ -2923,6 +2923,7 @@ def test_profiles_expand_components_into_independent_session_nodes(profile):
         CASCADE_PORTS,
         input=(*CASCADE_PORTS.input, *camera),
         skips_screen_blocks=profile == "qwen3-asr-qwen3.8-27b-vivian-screen",
+        reserved_tool_names=("tts_start",) if "-tts-tool" in profile else (),
     )
     assert {
         name
