@@ -318,7 +318,7 @@ async function pollStatus() {
 }
 
 function renderTranscript() {
-  let text = session ? session.transcript : "";
+  let text = session ? session.displayedTranscript : "";
   // The transcript keeps the text of screen blocks, without the tags around them, when the reply audio skips them.
   if (session && session.skipsScreenBlocks) text = text.replace(/<\/?screen>/gi, "");
   const paragraphs = text.split("\n").filter((line) => line.trim());
@@ -688,7 +688,10 @@ function sessionListeners() {
     },
     text: renderTranscript,
     screenDismissed: renderHeard,
-    progress: renderHeard,
+    progress: (id) => {
+      if (session.reply(id)?.keptEnd != null) renderTranscript();
+      else renderHeard();
+    },
     played: renderHeard,
     drained: () => {},
     warning: (message) => warn(message),

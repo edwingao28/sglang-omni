@@ -717,6 +717,29 @@ test("pause freezes input, camera and media time; resume keeps the call and stop
   assert.equal(socket.sent.length, sentBeforeClose);
 });
 
+test("the history panel keeps the confirmed prefix of a cut reply without trimming the next one", () => {
+  const app = createApp({});
+  app.run(`
+    document.createElement = () => ({});
+    ui.caption.replaceChildren = () => {};
+    ui.transcript.replaceChildren = (...rows) => { ui.transcript.textContent = rows.map((row) => row.textContent).join("|"); };
+    session = new DuplexSession({ now: () => 0, listeners: sessionListeners() });
+    session.handle({ type: "response.created", response: { id: "first" } });
+    session.handle({ type: "response.output_audio_transcript.delta", response_id: "first", delta: "🪐好。" });
+    session.handle({ type: "response.output_audio_transcript.delta", response_id: "first", delta: "没播完。" });
+    session.played("first", 500, true);
+    session.handle({ type: "response.done", response: { id: "first", status: "cancelled" } });
+    session.handle({ type: "response.created", response: { id: "second" } });
+    session.handle({ type: "response.output_audio_transcript.delta", response_id: "second", delta: "Next." });
+  `);
+  assert.equal(app.run("ui.transcript.textContent"), "🪐好。没播完。|Next.");
+  app.run('session.handle({ type: "sglang.response.heard", response_id: "first", text_end: 3 })');
+  assert.equal(app.run("ui.transcript.textContent"), "🪐好。|Next.");
+  assert.equal(app.run("session.transcript"), "🪐好。没播完。\nNext.");
+  app.run('session.handle({ type: "response.output_audio_transcript.delta", response_id: "first", delta: "Late." })');
+  assert.equal(app.run("ui.transcript.textContent"), "🪐好。|Next.");
+});
+
 test("a new utterance clears the card even before the next reply and late playback cannot restore it", () => {
   const app = createApp({});
   app.run(`

@@ -164,7 +164,7 @@ export class DuplexSession {
     this.responseId = null;
     // Turn-based servers report the user's speech from their VAD.
     this.userSpeaking = false;
-    this.transcript = "";
+    this.transcriptParts = [];
     this.lastLatencyMs = null;
     this.playbackUnderruns = [];
     this.playbackUnderrunCount = 0;
@@ -178,6 +178,27 @@ export class DuplexSession {
     this.image = null;
     this.frameFeed = null;
     this.framesInFlight = new Set();
+  }
+
+  // Keep the received transcript intact. A late cut can shorten an earlier
+  // paragraph in the panel after the next reply has already started.
+  get transcript() {
+    return this.transcriptParts.map((part) => part.text).join("");
+  }
+
+  get displayedTranscript() {
+    return this.transcriptParts.map(({ text, start, cut }) =>
+      cut?.end == null ? text : text.slice(0, Math.max(0, cut.end - start)),
+    ).join("");
+  }
+
+  appendTranscript(text, reply) {
+    if (!text) return;
+    // Coalesce adjacent deltas without retaining playback state in old paragraphs.
+    const cut = reply?.transcriptCut;
+    const last = this.transcriptParts.at(-1);
+    if (cut && last?.cut === cut) last.text += text;
+    else this.transcriptParts.push({ text, start: reply?.text.length ?? 0, cut });
   }
 
   get unitMs() {
@@ -505,7 +526,7 @@ export class DuplexSession {
       case "response.created":
         this.responseOpen = true;
         this.responseId = (event.response && event.response.id) || null;
-        this.replies.set(this.responseId, { text: "", screen: "", itemId: null, progress: [], playedMs: 0, queuedMs: 0, captionEnd: 0, stopped: false, textStopped: false, status: null, keptEnd: null });
+        this.replies.set(this.responseId, { text: "", transcriptCut: { end: null }, screen: "", itemId: null, progress: [], playedMs: 0, queuedMs: 0, captionEnd: 0, stopped: false, textStopped: false, status: null, keptEnd: null });
         this.lastReplyId = this.responseId;
         this.screenReplyId = this.responseId;
         if (this.replies.size > MAX_REPLIES_KEPT) this.replies.delete(this.replies.keys().next().value);
@@ -528,7 +549,7 @@ export class DuplexSession {
         const reply = this.reply(event.response_id || this.responseId);
         // A reply can also be cut before playback while its lookup is still pending.
         if (reply?.textStopped || (reply?.stopped && reply.playedMs === 0)) break;
-        this.transcript += event.delta || "";
+        this.appendTranscript(event.delta, reply);
         if (reply) {
           reply.text += event.delta || "";
           this.advanceCaption(reply);
@@ -564,7 +585,12 @@ export class DuplexSession {
       }
       case "sglang.response.heard": {
         const reply = this.reply(event.response_id);
-        if (reply) reply.keptEnd = event.text_end;
+        if (!reply || !this.outputModalities.includes("audio")) break;
+        if (reply.itemId && event.item_id && reply.itemId !== event.item_id) break;
+        if (!Number.isSafeInteger(event.text_end) || event.text_end < 0 || event.text_end > [...reply.text].length) break;
+        // Late alignment can revise the retained prefix, even after response.done.
+        reply.keptEnd = event.text_end;
+        reply.transcriptCut.end = codeUnitOffset(reply.text, reply.keptEnd);
         this.emit("progress", event.response_id);
         break;
       }
@@ -576,7 +602,8 @@ export class DuplexSession {
         }
         this.responseOpen = false;
         this.responseId = null;
-        if (this.transcript && !this.transcript.endsWith("\n")) this.transcript += "\n";
+        const last = this.transcriptParts.at(-1);
+        if (last && !last.text.endsWith("\n")) this.appendTranscript("\n");
         this.emit("response", { open: false, id: event.response && event.response.id, status: event.response && event.response.status });
         break;
       }
