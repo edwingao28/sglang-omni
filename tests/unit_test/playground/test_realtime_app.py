@@ -13,7 +13,7 @@ from types import ModuleType
 from unittest.mock import Mock
 
 import pytest
-from aiohttp import web
+from aiohttp import ClientSession, WSServerHandshakeError, web
 from aiohttp.test_utils import TestServer
 from pydantic import ValidationError
 
@@ -181,3 +181,97 @@ async def test_minicpmo_warmup_keeps_its_settings_voice_and_image_round(
     assert upstream.image_appends == 1
     assert len(upstream.accepted_end_ms) == 2
     assert min(upstream.accepted_end_ms) > 0
+
+
+@pytest.mark.asyncio
+async def test_realtime_proxy_binds_reconnects_without_forwarding_access_links(
+    playground: ModuleType, monkeypatch
+):
+    async def upstream(request):
+        if request.query.get("resume_session_id") == "busy":
+            raise web.HTTPServiceUnavailable()
+        socket = web.WebSocketResponse()
+        await socket.prepare(request)
+        await socket.send_json(
+            {
+                "query": dict(request.query),
+                "owner": request.headers.get("Authorization"),
+                "origin": request.headers.get("Origin"),
+            }
+        )
+        await socket.close()
+        return socket
+
+    async def skip_warmup(api_base):
+        pass
+
+    monkeypatch.setattr(playground, "warmup", skip_warmup)
+    app = web.Application()
+    app.router.add_get("/v1/realtime", upstream)
+    async with TestServer(app) as backend:
+        demo = playground.create_app(str(backend.make_url("/")).rstrip("/"))
+        async with TestServer(demo) as proxy, ClientSession() as client:
+
+            async def connect(query):
+                async with client.ws_connect(
+                    proxy.make_url("/v1/realtime?" + query)
+                ) as ws:
+                    return await ws.receive_json()
+
+            first = await connect("resume=1&token=access-a&private=x")
+            same = await connect("resume_session_id=s&token=access-a")
+            other = await connect("resume_session_id=s&token=access-b")
+            assert first["query"] == {"resume": "1"}
+            assert same["query"] == other["query"] == {"resume_session_id": "s"}
+            assert first["owner"] == same["owner"] != other["owner"]
+            assert first["owner"] and "access-a" not in first["owner"]
+            assert first["origin"] is None
+            assert await connect("token=access-a") == {
+                "query": {},
+                "owner": None,
+                "origin": None,
+            }
+            same_origin = str(proxy.make_url("/")).rstrip("/")
+            async with client.ws_connect(
+                proxy.make_url("/v1/realtime"), origin=same_origin
+            ) as ordinary:
+                assert (await ordinary.receive_json())["origin"] == same_origin
+            with pytest.raises(WSServerHandshakeError) as denied:
+                await client.ws_connect(
+                    proxy.make_url("/v1/realtime?resume=1&token=access-a"),
+                    origin="https://unrelated.example",
+                )
+            assert denied.value.status == 403
+            with pytest.raises(WSServerHandshakeError) as untrusted_host:
+                await client.ws_connect(
+                    proxy.make_url("/v1/realtime?resume=1&token=access-a"),
+                    origin="http://untrusted.example",
+                    headers={"Host": "untrusted.example"},
+                )
+            assert untrusted_host.value.status == 403
+            async with client.ws_connect(
+                proxy.make_url("/v1/realtime?resume_session_id=busy")
+            ) as ws:
+                await ws.receive()
+                assert ws.close_code == 1013
+
+        public = playground.create_app(
+            str(backend.make_url("/")).rstrip("/"),
+            public_origin="https://trusted.example",
+        )
+        async with TestServer(public) as proxy, ClientSession() as client:
+            async with client.ws_connect(
+                proxy.make_url("/v1/realtime?resume=1&token=access-a"),
+                origin="https://trusted.example",
+                headers={"Host": "trusted.example"},
+            ) as ws:
+                forwarded = await ws.receive_json()
+                assert forwarded["query"] == {"resume": "1"}
+                assert forwarded["origin"] is None
+            with pytest.raises(WSServerHandshakeError) as mismatched_host:
+                await client.ws_connect(
+                    proxy.make_url("/v1/realtime?resume=1&token=access-a"),
+                    origin="https://trusted.example",
+                    headers={"Host": "untrusted.example"},
+                )
+            assert mismatched_host.value.status == 403

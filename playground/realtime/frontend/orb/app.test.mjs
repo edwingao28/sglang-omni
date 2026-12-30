@@ -10,7 +10,7 @@ const appSource = readFileSync(new URL("./app.js", import.meta.url), "utf8").rep
 const workletSource = readFileSync(new URL("./worklet.js", import.meta.url), "utf8");
 
 // elements receives the page's elements by id, so a test can read a control's state or label; microphone grants a fake microphone whose capture node a test feeds frames; the clock is performance.now, advanced by advance(ms), and runTimers() fires the timeouts still pending; pageConfig adds the window.DEMO_* settings a deployment's config.js sets.
-function createApp({ actualSampleRate, loadModule = async () => {}, closeCaptureContext = async () => {}, sessionOptions = {}, elements = new Map(), microphone = false, pageConfig = {} } = {}) {
+function createApp({ actualSampleRate, loadModule = async () => {}, closeCaptureContext = async () => {}, sessionOptions = {}, elements = new Map(), microphone = false, pageConfig = {}, search = "" } = {}) {
   const nodes = [];
   const timers = new Map();
   let timerCount = 0;
@@ -24,7 +24,7 @@ function createApp({ actualSampleRate, loadModule = async () => {}, closeCapture
     SMPLX_MOTION: "smplx_motion",
     SkeletonView: class { push() {} draw() {} reset() {} voiceAt(mediaMs, playing) { this.voice = [mediaMs, playing]; } },
     window: { DEMO_WS_URL: "ws://localhost/v1/realtime", addEventListener() {}, ...pageConfig },
-    location: { search: "" },
+    location: { search },
     URLSearchParams,
     performance: { now: () => clock.now },
     navigator: { mediaDevices: { getUserMedia: async () => {
@@ -54,6 +54,7 @@ function createApp({ actualSampleRate, loadModule = async () => {}, closeCapture
     CameraControl,
     Orb: class {},
     Settings: class {
+      capabilities = pageConfig.capabilities || null;
       async init() {}
       lock() {}
       sessionOptions() { return sessionOptions; }
@@ -120,7 +121,8 @@ function createApp({ actualSampleRate, loadModule = async () => {}, closeCapture
     WebSocket: class {
       static OPEN = 1;
       static CLOSING = 2;
-      constructor() {
+      constructor(url) {
+        this.url = url;
         this.readyState = 0;
         this.listeners = {};
         this.sent = [];
@@ -131,10 +133,11 @@ function createApp({ actualSampleRate, loadModule = async () => {}, closeCapture
       open(sglang = {}) {
         this.readyState = 1;
         this.listeners.open();
-        this.receive({ type: "session.created", session: { id: "test-session", sglang } });
+        if (!this.url.includes("resume_session_id=")) this.receive({ type: "session.created", session: { id: "test-session", sglang } });
       }
       receive(event) { this.listeners.message({ data: JSON.stringify(event) }); }
       async close() { this.readyState = 3; await this.listeners.close({ code: 1000 }); }
+      async drop(code = 1006) { this.readyState = 3; await this.listeners.close({ code }); }
     },
   });
   vm.runInContext(appSource, context);
@@ -238,6 +241,145 @@ test("a registered renderer draws sglang.output_chunk of its format and other fo
   session.handle({ type: "sglang.output_chunk", response_id: null, modality: "image", format: "image_asset", t_start_ms: 0, duration_ms: 0, payload: { url: "a.png" } });
   session.handle({ type: "sglang.output_chunk", response_id: "resp_0", modality: "motion", format: "smplx_motion", t_start_ms: 0, duration_ms: 80, payload_b64: "cG9zZQ==" });
   assert.deepEqual(drawn, [["a.png", true]]);
+});
+
+test("resuming sends only input the server missed and rotates a redacted credential", async () => {
+  const sent = [];
+  const session = new DuplexSession({ transport: (event) => sent.push(event), now: () => 0, outputModalities: ["audio"] });
+  await session.handle({ type: "session.created", sglang: { server_seq: 1 }, session: { id: "same-session" } });
+  await session.handle({ type: "session.updated", sglang: { server_seq: 2 }, session: { sglang: { granted: { supports_resume: true, input_audio_format: { rate: 16000 }, output_audio_format: { rate: 24000 } } } } });
+  await session.handle({ type: "session.resume_ready", session_id: "same-session", resume_token: "old-secret", resume_grace_ms: 30000 });
+  session.pushInput(new Int16Array(2560));
+  assert.deepEqual(sent.filter((event) => event.type === "input_audio_buffer.append").map((event) => event.sglang.seq), [0, 1]);
+  assert.equal(session.suspend(), true);
+  const request = session.resumeRequest({ generation: 1, played_samples: 100, queued_samples: 200 });
+  assert.equal(request.last_event_seq, 2);
+  assert.equal(request.next_input_seq, 0);
+  const resent = [];
+  session.transport = (event) => resent.push(event);
+  await session.handle({ type: "session.resumed", session_id: "same-session", resume_token: "new-secret", next_input_seq: 1 });
+  assert.equal(session.resumeToken, "old-secret");
+  await session.handle({ type: "session.replay_complete", server_seq: 2 });
+  assert.deepEqual(resent.filter((event) => event.type === "input_audio_buffer.append").map((event) => event.sglang.seq), [1]);
+  assert.equal(session.resumeToken, "new-secret");
+  assert.ok(!session.exportTrace().includes("old-secret"));
+  assert.ok(!session.exportTrace().includes("new-secret"));
+});
+
+test("the browser holds a half-played reply during a drop and resumes it once", async () => {
+  const app = createApp({ search: "?token=owner-a", pageConfig: { capabilities: { supports_resume: true } }, sessionOptions: { outputModalities: ["audio"] } });
+  await app.connect();
+  const first = app.sockets.at(-1);
+  assert.ok(first.url.includes("resume=1"));
+  first.open();
+  grant(first, 1000);
+  first.receive({ type: "session.updated", session: { sglang: { granted: { supports_resume: true, native_unit_ms: 1000, interaction: "native", input_audio_format: { rate: 16000 }, output_audio_format: { rate: 24000 } } } } });
+  first.receive({ type: "session.resume_ready", session_id: "test-session", resume_token: "old-secret", resume_grace_ms: 30000 });
+  first.receive({ type: "response.created", response: { id: "reply" } });
+  first.receive({ type: "response.output_audio.delta", response_id: "reply", delta: Buffer.alloc(48000, 32).toString("base64") });
+  await app.settled();
+  const node = app.nodes[0];
+  assert.ok(node.render(12000).some((sample) => sample > 0));
+  await first.drop();
+  const resumed = app.sockets.at(-1);
+  assert.notEqual(resumed, first);
+  assert.ok(resumed.url.includes("resume_session_id=test-session"));
+  assert.ok(node.render(2400).every((sample) => sample === 0));
+  resumed.open();
+  assert.equal(resumed.sent[0].type, "session.resume");
+  assert.equal(resumed.sent[0].resume_token, "old-secret");
+  resumed.receive({ type: "session.resumed", session_id: "test-session", resume_token: "new-secret", next_input_seq: 0 });
+  resumed.receive({ type: "session.replay_complete", server_seq: 0 });
+  await app.settled();
+  assert.equal(node.messages.filter((message) => message.type === "push").length, 1);
+  assert.ok(node.render(12000).some((sample) => sample > 0));
+  await resumed.close();
+});
+
+test("replayed cancellation drops unplayed audio before playback restarts", async () => {
+  const app = createApp({ search: "?token=owner-a", pageConfig: { capabilities: { supports_resume: true } }, sessionOptions: { outputModalities: ["audio"] } });
+  await app.connect();
+  const first = app.sockets.at(-1);
+  first.open();
+  first.receive({ type: "session.updated", session: { sglang: { granted: { supports_resume: true, native_unit_ms: 1000, interaction: "native", input_audio_format: { rate: 16000 }, output_audio_format: { rate: 24000 } } } } });
+  first.receive({ type: "session.resume_ready", session_id: "test-session", resume_token: "old-secret", resume_grace_ms: 30000 });
+  first.receive({ type: "response.created", response: { id: "reply" } });
+  first.receive({ type: "response.output_audio.delta", response_id: "reply", delta: Buffer.alloc(48000, 32).toString("base64") });
+  await app.settled();
+  const node = app.nodes[0];
+  node.render(12000);
+  await first.drop();
+  const resumed = app.sockets.at(-1);
+  resumed.open();
+  resumed.receive({ type: "session.resumed", session_id: "test-session", resume_token: "new-secret", next_input_seq: 0 });
+  resumed.receive({ type: "response.done", sglang: { server_seq: 1 }, response: { id: "reply", status: "cancelled" } });
+  resumed.receive({ type: "session.replay_complete", server_seq: 1 });
+  await app.settled();
+  assert.ok(node.render(12000).subarray(240).every((sample) => sample === 0));
+  assert.equal(node.messages.filter((message) => message.type === "push").length, 1);
+});
+
+test("hangup during a reconnect closes the resumed session before microphone restart", async () => {
+  const app = createApp({ search: "?token=owner-a", pageConfig: { capabilities: { supports_resume: true } }, sessionOptions: { outputModalities: ["audio"] } });
+  await app.connect();
+  const first = app.sockets.at(-1);
+  first.open();
+  first.receive({ type: "session.updated", session: { sglang: { granted: { supports_resume: true, native_unit_ms: 1000, interaction: "native", input_audio_format: { rate: 16000 }, output_audio_format: { rate: 24000 } } } } });
+  first.receive({ type: "session.resume_ready", session_id: "test-session", resume_token: "old-secret", resume_grace_ms: 30000 });
+  await app.settled();
+  await first.drop();
+  const resumed = app.sockets.at(-1);
+  await app.run("closeNow()");
+  resumed.open();
+  resumed.receive({ type: "session.resumed", session_id: "test-session", resume_token: "new-secret", next_input_seq: 0 });
+  resumed.receive({ type: "session.replay_complete", server_seq: 0 });
+  await app.settled();
+  assert.equal(resumed.sent.at(-1).type, "session.close");
+  assert.equal(app.session.state, "closing");
+});
+
+test("initial handshake capacity retries are bounded", async () => {
+  const app = createApp({ sessionOptions: { outputModalities: ["audio"] } });
+  await app.connect();
+  await app.sockets[0].drop(1006);
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    app.runTimers();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(app.sockets.length, attempt + 1);
+    await app.sockets.at(-1).drop(1006);
+  }
+  app.runTimers();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(app.sockets.length, 4);
+});
+
+test("hangup cancels a queued initial connection retry", async () => {
+  const app = createApp({ sessionOptions: { outputModalities: ["audio"] } });
+  await app.connect();
+  await app.sockets[0].drop(1006);
+  await app.run("closeNow()");
+  app.runTimers();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(app.sockets.length, 1);
+});
+
+test("an initial admission rejection retries configuration on the same socket only", async () => {
+  const app = createApp({ sessionOptions: { outputModalities: ["audio"] } });
+  await app.connect();
+  const socket = app.sockets[0];
+  socket.open();
+  await app.settled();
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const eventId = socket.sent.at(-1).event_id;
+    socket.receive({ type: "error", error: { code: "admission_rejected", event_id: eventId, message: "busy" }, sglang: { fatal: false } });
+    await app.settled();
+    app.runTimers();
+    assert.equal(socket.sent.at(-1).type, "session.update");
+    assert.equal(app.sockets.length, 1);
+  }
+  socket.receive({ type: "error", error: { code: "admission_rejected", event_id: socket.sent.at(-1).event_id, message: "busy" }, sglang: { fatal: false } });
+  await app.settled();
+  assert.equal(socket.sent.at(-1).type, "session.close");
 });
 
 test("reused nodes restore each granted profile and attribute status only to its session", async () => {

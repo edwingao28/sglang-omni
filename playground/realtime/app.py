@@ -4,17 +4,27 @@
 import argparse
 import asyncio
 import base64
+import hmac
 import io
 import json
 import logging
 import math
+import secrets
 from functools import lru_cache
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import numpy as np
 import soundfile as sf
 import yaml
-from aiohttp import ClientError, ClientSession, ClientTimeout, WSMsgType, web
+from aiohttp import (
+    ClientError,
+    ClientSession,
+    ClientTimeout,
+    WSMsgType,
+    WSServerHandshakeError,
+    web,
+)
 from huggingface_hub import try_to_load_from_cache
 from PIL import Image
 from scipy.signal import resample_poly
@@ -247,8 +257,25 @@ def create_app(
     api_base: str,
     model_name: str | None = None,
     preset_root: Path = DEFAULT_PRESET_ROOT,
+    *,
+    public_origin: str | None = None,
 ) -> web.Application:
+    public_host = None
+    if public_origin is not None:
+        parsed = urlsplit(public_origin)
+        if (
+            parsed.scheme not in ("http", "https")
+            or not parsed.hostname
+            or parsed.username
+            or parsed.password
+            or parsed.path
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise ValueError("public_origin must be an exact HTTP(S) origin")
+        public_host = parsed.netloc.lower()
     app = web.Application()
+    owner_salt = secrets.token_bytes(32)
 
     async def prepare(application: web.Application) -> None:
         await warmup(api_base)
@@ -270,12 +297,40 @@ def create_app(
             return web.json_response({"error": str(error)}, status=502)
 
     async def realtime(request: web.Request) -> web.WebSocketResponse:
+        origin = request.headers.get("Origin")
+        if origin is not None:
+            local = request.url.host in ("127.0.0.1", "::1", "localhost")
+            local_match = local and origin == f"{request.scheme}://{request.host}"
+            public_match = (
+                public_origin is not None
+                and origin == public_origin
+                and request.host.lower() == public_host
+            )
+            if not (local_match or public_match):
+                raise web.HTTPForbidden(text="WebSocket origin is not this demo")
         browser = web.WebSocketResponse(max_msg_size=16 * 1024 * 1024)
         await browser.prepare(request)
+        params = {
+            key: request.query[key]
+            for key in ("resume", "resume_session_id")
+            if key in request.query
+        }
+        resumable = params.get("resume") == "1" or "resume_session_id" in params
+        headers = {}
+        token = request.query.get("token")
+        if token and resumable:
+            # Bind both connections without copying the gateway credential upstream.
+            owner = hmac.digest(owner_salt, token.encode(), "sha256").hex()
+            headers["Authorization"] = f"Bearer {owner}"
         try:
             async with ClientSession() as client:
                 async with client.ws_connect(
-                    f"{api_base}/v1/realtime", max_msg_size=16 * 1024 * 1024
+                    f"{api_base}/v1/realtime",
+                    params=params,
+                    # Only resume has its browser Origin bound and checked at this proxy.
+                    origin=None if resumable else origin,
+                    headers=headers,
+                    max_msg_size=16 * 1024 * 1024,
                 ) as upstream:
 
                     async def send_input() -> None:
@@ -305,6 +360,8 @@ def create_app(
                     for result in results:
                         if isinstance(result, Exception):
                             raise result
+        except WSServerHandshakeError as error:
+            await browser.close(code=1013 if error.status in (429, 503) else 1008)
         except (ClientError, TimeoutError, ConnectionError) as error:
             if not browser.closed:
                 await browser.send_json(
@@ -404,6 +461,10 @@ if __name__ == "__main__":
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument("--model-name", default=None)
     parser.add_argument(
+        "--public-origin",
+        help="exact trusted browser origin allowed in addition to loopback",
+    )
+    parser.add_argument(
         "--preset-root",
         type=Path,
         default=DEFAULT_PRESET_ROOT,
@@ -411,7 +472,12 @@ if __name__ == "__main__":
     )
     args = parser.parse_args()
     web.run_app(
-        create_app(args.api_base.rstrip("/"), args.model_name, args.preset_root),
+        create_app(
+            args.api_base.rstrip("/"),
+            args.model_name,
+            args.preset_root,
+            public_origin=args.public_origin,
+        ),
         host=args.host,
         port=args.port,
     )

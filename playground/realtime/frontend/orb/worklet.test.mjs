@@ -109,6 +109,20 @@ test("a native buffer waits for its target and adapts upward after an underrun",
   assert.equal(adaptive.statuses.at(-1).targetMs, 400);
 });
 
+test("a disconnect pauses the unplayed tail and cancellation removes it before resume", () => {
+  const playback = createPlayback(24000);
+  playback.send({ type: "push", samples: new Float32Array(24000).fill(0.2), responseId: "reply" });
+  assert.ok(playback.render(12000).some((sample) => sample > 0));
+  playback.send({ type: "pause" });
+  const cursor = playback.statuses.at(-1);
+  assert.equal(cursor.type, "playback.cursor");
+  assert.ok(cursor.queuedSamples > 0);
+  assert.ok(playback.render(12000).every((sample) => sample === 0));
+  playback.send({ type: "cancel", responseId: "reply" });
+  playback.send({ type: "resume" });
+  assert.ok(playback.render(12000).subarray(240).every((sample) => sample === 0));
+});
+
 test("backlog accelerates without dropping unless a skip policy is configured and the hard cap still applies", () => {
   const playback = createPlayback(24000);
   playback.send({ type: "config", nativeUnitSamples: 24000 });

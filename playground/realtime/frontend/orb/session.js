@@ -128,6 +128,13 @@ export class DuplexSession {
     this.frameFeed = null;
     this.frames = [];
     this.framesSkipped = 0;
+    this.resumeToken = null;
+    this.resumeGraceMs = 0;
+    this.lastServerSeq = 0;
+    this.lastAcknowledgedServerSeq = 0;
+    this.pendingResume = null;
+    this.updateRetries = 0;
+    this.updateConfig = null;
   }
 
   // Granted image parameters ({format, maxBytes, framesPerUnit}) or null.
@@ -157,6 +164,51 @@ export class DuplexSession {
   // Whether the server stops its open reply on response.cancel; otherwise a page can only mute its playback.
   get cancellable() {
     return Boolean(this.granted) && this.granted.supports_cancel === true;
+  }
+
+  get canResume() {
+    return Boolean(this.resumeToken && this.granted?.supports_resume && this.sessionId);
+  }
+
+  suspend() {
+    if (this.state !== "ready" || !this.canResume) return false;
+    this.state = "suspended";
+    this.emit("state", this.state);
+    return true;
+  }
+
+  resumeRequest(playback) {
+    if (!this.canResume || !playback) return null;
+    const firstPacket = this.packets.find((packet) => !packet.acked);
+    return {
+      type: "session.resume",
+      resume_token: this.resumeToken,
+      last_event_seq: this.lastServerSeq,
+      next_input_seq: firstPacket ? firstPacket.seq : this.nextSeq,
+      playback,
+    };
+  }
+
+  resumeInput(nextInputSeq) {
+    if (!Number.isSafeInteger(nextInputSeq) || nextInputSeq < 0 || nextInputSeq > this.nextSeq) return false;
+    for (const packet of this.packets) {
+      if (packet.seq < nextInputSeq) {
+        packet.acked = true;
+        packet.pcm = null;
+      } else if (!packet.pcm) {
+        return false;
+      } else {
+        packet.eventId = null;
+        packet.sendMs = null;
+      }
+    }
+    const pending = this.packets.filter((packet) => packet.seq >= nextInputSeq);
+    if (pending.length && (pending[0].seq !== nextInputSeq || pending.at(-1).seq !== this.nextSeq - 1 || pending.length !== this.nextSeq - nextInputSeq)) return false;
+    this.inputPaused = false;
+    this.state = "ready";
+    this.pump();
+    this.emit("state", this.state);
+    return true;
   }
 
   // Asks the server to stop the open reply, once; its response.done then says whether it was cancelled.
@@ -318,7 +370,14 @@ export class DuplexSession {
   }
 
   async handle(event, receivedAtMs = this.now()) {
-    this.record("receive", event);
+    const serverSeq = event.sglang?.server_seq;
+    if (serverSeq !== undefined) {
+      if (!Number.isSafeInteger(serverSeq) || serverSeq < 1) return this.fail("The server sent an invalid event sequence.");
+      if (serverSeq <= this.lastServerSeq) return event;
+      if (serverSeq !== this.lastServerSeq + 1) return this.fail("An event is missing. Start a new conversation.");
+      this.lastServerSeq = serverSeq;
+    }
+    this.record("receive", event.resume_token ? { ...event, resume_token: "<redacted>" } : event);
     const extension = event.sglang || {};
     switch (event.type) {
       case "session.created": {
@@ -340,9 +399,28 @@ export class DuplexSession {
           extension.tentative_barge_in = true;
         }
         if (Object.keys(extension).length) session.sglang = extension;
+        this.updateConfig = session;
         this.updateEventId = this.send("session.update", { session }).event_id;
         break;
       }
+      case "session.resume_ready":
+        if (event.session_id === this.sessionId && this.granted?.supports_resume && typeof event.resume_token === "string") {
+          this.resumeToken = event.resume_token;
+          this.resumeGraceMs = event.resume_grace_ms;
+        }
+        break;
+      case "session.resumed":
+        if (event.session_id !== this.sessionId || typeof event.resume_token !== "string") return this.fail("The resumed session changed identity.");
+        this.pendingResume = { token: event.resume_token, nextInputSeq: event.next_input_seq };
+        this.state = "resuming";
+        this.emit("state", this.state);
+        break;
+      case "session.replay_complete":
+        if (this.state !== "resuming" || event.server_seq !== this.lastServerSeq || !this.resumeInput(this.pendingResume?.nextInputSeq)) return this.fail("Resume history is incomplete. Start a new conversation.");
+        this.resumeToken = this.pendingResume.token;
+        this.pendingResume = null;
+        this.emit("resumed");
+        break;
       case "session.updated": {
         const sessionExtension = event.session.sglang || {};
         this.granted = sessionExtension.granted;
@@ -374,11 +452,12 @@ export class DuplexSession {
         break;
       }
       case "sglang.input_audio.accepted": {
-        const packet = this.packetFor(event.client_event_id);
+        const packet = this.packets.find((item) => item.seq === event.seq) || this.packetFor(event.client_event_id);
         if (packet) {
           // Acked packets are kept for latency lookups only; drop their PCM.
           packet.acked = true;
           packet.pcm = null;
+          while (this.packets.length > 64 && this.packets[0].acked) this.packets.shift();
         }
         break;
       }
@@ -478,6 +557,10 @@ export class DuplexSession {
       default:
         break;
     }
+    if (this.state === "ready" && this.lastServerSeq - this.lastAcknowledgedServerSeq >= 16) {
+      this.send("session.ack", { server_seq: this.lastServerSeq });
+      this.lastAcknowledgedServerSeq = this.lastServerSeq;
+    }
     return event;
   }
 
@@ -521,6 +604,14 @@ export class DuplexSession {
     const extension = event.sglang || {};
     if (!extension.fatal && error.event_id && this.abandoned.has(error.event_id)) return;
     if (!extension.fatal && this.state === "negotiating" && error.event_id === this.updateEventId) {
+      if (error.code === "admission_rejected" && this.updateRetries < 2 && this.updateConfig) {
+        this.updateRetries += 1;
+        this.emit("warning", "The model is busy. Retrying this call's setup.");
+        setTimeout(() => {
+          if (this.state === "negotiating") this.updateEventId = this.send("session.update", { session: this.updateConfig }).event_id;
+        }, this.updateRetries * 250);
+        return;
+      }
       // The server keeps waiting for a session.update it can accept, but this page sends only one, so the call cannot start.
       this.fail(`The server rejected these settings: ${error.message || error.code || "unknown error"}${error.param ? ` (${error.param})` : ""}`);
       return;
@@ -557,7 +648,10 @@ export class DuplexSession {
       this.state = "error";
       this.emit("state", this.state);
     }
-    this.emit("warning", `${error.code || "error"}: ${error.message || "unknown error"}`);
+    const restartRequired = extension.fatal && ["session_capacity_exhausted", "output_budget_exhausted"].includes(error.code);
+    this.emit("warning", restartRequired
+      ? "The server ran out of capacity. Start a new conversation; this call cannot be retried."
+      : `${error.code || "error"}: ${error.message || "unknown error"}`);
   }
 
   fail(message) {

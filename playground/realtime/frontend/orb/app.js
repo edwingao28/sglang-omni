@@ -34,6 +34,11 @@ function wsUrl() {
   return `${base}${base.includes("?") ? "&" : "?"}token=${encodeURIComponent(token)}`;
 }
 
+function resumeUrl(sessionId) {
+  const base = wsUrl();
+  return `${base}${base.includes("?") ? "&" : "?"}resume_session_id=${encodeURIComponent(sessionId)}`;
+}
+
 const CLOSE_MESSAGES = {
   4401: "This demo needs an access link with a token.",
   4408: "The session time limit was reached. Thanks for trying the demo!",
@@ -59,6 +64,11 @@ let playbackRate = 24000;
 let lastResponseId = null;
 let playbackControlSequence = 0;
 let eventChain = Promise.resolve();
+let lastPlaybackCursor = null;
+let initialRetryCount = 0;
+let resumeAttemptActive = false;
+let manualClose = false;
+let hangupOnResume = false;
 let remoteBusy = false;
 let serverUp = null;
 let sessionStart = null;
@@ -419,6 +429,7 @@ function sessionListeners(activeSession) {
     },
     granted: async () => {
       if (session !== activeSession || !isReady()) return;
+      initialRetryCount = 0;
       sessionStart = performance.now();
       await ensurePlayback(activeSession.outputRate);
       if (session !== activeSession || !isReady()) return;
@@ -426,6 +437,7 @@ function sessionListeners(activeSession) {
       if (node !== boundPlaybackNode) {
         boundPlaybackNode = node;
         const generation = ++playbackGeneration;
+        lastPlaybackCursor = { generation, played_samples: 0, queued_samples: 0 };
         node.port.onmessage = ({ data }) => {
           if (session !== activeSession || playbackNode !== node || generation !== playbackGeneration || data.generation !== generation) return;
           if (data.type === "control.applied") {
@@ -444,8 +456,13 @@ function sessionListeners(activeSession) {
             });
             return;
           }
+          if (data.type === "playback.cursor") {
+            lastPlaybackCursor = { generation, played_samples: data.playedSamples, queued_samples: data.queuedSamples };
+            return;
+          }
           if (data.type !== "status") return;
           const { droppedMs, rate, queueMs, targetMs, playedMs, pushedMs, buffering, underruns, outputRms, responseOpen } = data;
+          lastPlaybackCursor = { generation, played_samples: data.playedSamples, queued_samples: data.queuedSamples };
           skeleton.voiceAt(skippedMs + pushedMs - queueMs, !buffering);
           activeSession.record("local", { type: "playback.status", generation, droppedMs, rate, queueMs, targetMs, playedMs, buffering, underruns, outputRms, responseOpen, paused: data.paused });
         };
@@ -512,16 +529,31 @@ function sessionListeners(activeSession) {
     drained: () => {},
     image: () => setButtons(),
     frame: renderFrames,
+    resumed: () => {
+      connecting = false;
+      if (playbackNode) playbackNode.port.postMessage({ type: "resume" });
+      if (hangupOnResume) {
+        hangupOnResume = false;
+        activeSession.close();
+      } else {
+        startMic().catch((error) => warn(`Microphone: ${error.message}`, true));
+      }
+      setButtons();
+    },
     warning: (message) => warn(message),
     // A failure ends the call, so its reason stays up until the next call.
     failed: (message) => warn(message, true),
   };
 }
 
-async function connect() {
+async function connect(retrying = false) {
+  if (retrying && manualClose) return;
   if (connecting || isOpen()) return;
   if (!window.DEMO_WS_URL) throw new Error("This page is not configured with a server address.");
   lastResponseId = null;
+  if (!retrying) initialRetryCount = 0;
+  manualClose = false;
+  hangupOnResume = false;
   connecting = true;
   await stopInput();
   stopCamera();
@@ -531,6 +563,7 @@ async function connect() {
   mutedAt = -Infinity;
   stoppedAt = -Infinity;
   session = null;
+  lastPlaybackCursor = null;
   skeleton.reset();
   ui.skeletonView.hidden = true;
   ui.orb.hidden = false;
@@ -543,9 +576,10 @@ async function connect() {
     await eventChain;
     // Open playback inside the click so Chrome's autoplay policy lets it run.
     await ensurePlayback(playbackRate);
-    activeSocket = new WebSocket(wsUrl());
-    socket = activeSocket;
     const options = settings.sessionOptions();
+    const supportsResume = settings.capabilities?.supports_resume === true && options.outputModalities?.join(",") === "audio" && Boolean(new URLSearchParams(location.search).get("token"));
+    activeSocket = new WebSocket(`${wsUrl()}${wsUrl().includes("?") ? "&" : "?"}resume=${supportsResume ? "1" : "0"}`);
+    socket = activeSocket;
     const activeSession = new DuplexSession({
       transport: (event) => activeSocket.send(JSON.stringify(event)),
       now: () => performance.now(),
@@ -575,20 +609,11 @@ async function connect() {
     });
     activeSocket.addEventListener("error", () => {
       if (socket !== activeSocket) return;
-      warn("Could not reach the demo server. It may be offline; please try again later.", true);
+      if (activeSession.sessionId) warn("The connection was interrupted. Trying to reconnect.");
     });
     activeSocket.addEventListener("close", async (event) => {
       if (socket !== activeSocket) return;
-      connecting = false;
-      socket = null;
-      lastResponseId = null;
-      resetPlayback();
-      stopCamera();
-      await stopInput();
-      if (CLOSE_MESSAGES[event.code]) warn(CLOSE_MESSAGES[event.code], true);
-      if (event.code === 4429) remoteBusy = true;
-      setButtons();
-      pollStatus();
+      await onSocketClosed(activeSocket, activeSession, event);
     });
   } catch (error) {
     connecting = false;
@@ -597,6 +622,96 @@ async function connect() {
     warn(error.message, true);
     setButtons();
   }
+}
+
+async function onSocketClosed(activeSocket, activeSession, event) {
+  if (socket !== activeSocket) return;
+  socket = null;
+  const resume = !manualClose && !resumeAttemptActive && session === activeSession && lastPlaybackCursor && activeSession.suspend();
+  if (resume && playbackNode) playbackNode.port.postMessage({ type: "pause" });
+  connecting = Boolean(resume);
+  await stopInput();
+  if (session !== activeSession || socket !== null) return;
+  stopCamera();
+  if (resume) {
+    setButtons();
+    resumeConnection(activeSession).catch((error) => warn(error.message, true));
+    return;
+  }
+  connecting = false;
+  if (!manualClose && !activeSession.sessionId && [1006, 1013].includes(event.code) && initialRetryCount < 3) {
+    const delayMs = 500 * (2 ** initialRetryCount++);
+    warn("The server is busy. Retrying the connection.");
+    setTimeout(() => connect(true).catch((error) => warn(error.message, true)), delayMs);
+    return;
+  }
+  if (CLOSE_MESSAGES[event.code]) warn(CLOSE_MESSAGES[event.code], true);
+  if (event.code === 4429) remoteBusy = true;
+  lastResponseId = null;
+  if (playbackNode) playbackNode.port.postMessage({ type: "reset", generation: ++playbackGeneration });
+  setButtons();
+  pollStatus();
+}
+
+async function resumeConnection(activeSession) {
+  resumeAttemptActive = true;
+  const deadline = performance.now() + activeSession.resumeGraceMs;
+  try {
+    // Fast failed handshakes should keep trying across the granted grace period.
+    for (let attempt = 0; attempt < 12 && performance.now() < deadline; attempt += 1) {
+      if (attempt) {
+        const delay = Math.min(500 * (2 ** (attempt - 1)), 4000, deadline - performance.now());
+        await new Promise((resolve) => setTimeout(resolve, delay));
+      }
+      if (session !== activeSession || manualClose || performance.now() >= deadline) break;
+      const request = activeSession.resumeRequest(lastPlaybackCursor);
+      if (!request) break;
+      const activeSocket = new WebSocket(resumeUrl(activeSession.sessionId));
+      socket = activeSocket;
+      activeSession.transport = (event) => activeSocket.send(JSON.stringify(event));
+      let resumeRejected = false;
+      let resumeCompleted = false;
+      const result = await new Promise((resolve) => {
+        let settled = false;
+        const finish = (value) => { if (!settled) { settled = true; clearTimeout(timeout); resolve(value); } };
+        const timeout = setTimeout(() => { activeSocket.close(); finish(false); }, Math.min(6000, deadline - performance.now()));
+        activeSocket.addEventListener("open", () => activeSocket.send(JSON.stringify(request)));
+        activeSocket.addEventListener("message", (message) => {
+          eventChain = eventChain.then(async () => {
+            if (socket !== activeSocket) return;
+            const event = JSON.parse(message.data);
+            await activeSession.handle(event);
+            if (event.type === "session.replay_complete") { resumeCompleted = true; finish(true); }
+            if (event.error?.code === "resume_unavailable") { resumeRejected = true; finish(false); }
+          }).catch((error) => { warn(`Server event: ${error.message}`, true); finish(false); });
+        });
+        activeSocket.addEventListener("close", (event) => {
+          if (socket !== activeSocket) return;
+          if (settled && resumeCompleted) onSocketClosed(activeSocket, activeSession, event).catch((error) => warn(error.message, true));
+          else { socket = null; finish(false); }
+        });
+        activeSocket.addEventListener("error", () => {});
+      });
+      if (result && activeSession.state === "ready") {
+        resumeAttemptActive = false;
+        remoteBusy = false;
+        setButtons();
+        return;
+      }
+      if (socket === activeSocket) socket = null;
+      if (activeSocket.readyState < WebSocket.CLOSING) activeSocket.close();
+      if (resumeRejected) break;
+    }
+  } finally {
+    resumeAttemptActive = false;
+  }
+  if (session !== activeSession) return;
+  connecting = false;
+  activeSession.resumeToken = null;
+  activeSession.state = "error";
+  if (playbackNode) playbackNode.port.postMessage({ type: "clear" });
+  warn("The call could not reconnect. Start a new conversation.", true);
+  setButtons();
 }
 
 function feedInput(frame) {
@@ -673,6 +788,13 @@ async function stopInput() {
 async function closeNow() {
   const activeSession = session;
   const activeSocket = socket;
+  if (activeSession?.canResume && connecting) {
+    hangupOnResume = true;
+    if (playbackNode) playbackNode.port.postMessage({ type: "clear" });
+    setButtons();
+    return;
+  }
+  manualClose = true;
   if (activeSession && isOpen() && activeSession.controlledPlayback) {
     await activeSession.close();
   } else {
