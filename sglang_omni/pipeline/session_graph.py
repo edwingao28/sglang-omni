@@ -365,7 +365,9 @@ class SessionGraphRunner(CoordinatorSessions):
         return (
             name in graph.pacers
             and output.turn == turn
-            and is_presentation_chunk(output)
+            and is_presentation_chunk(
+                output, interrupted=turn in graph.interrupted_output
+            )
         )
 
     def is_presentation_interrupted(
