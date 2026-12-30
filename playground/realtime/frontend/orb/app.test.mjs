@@ -358,9 +358,12 @@ test("hangup cancels a queued initial connection retry", async () => {
   await app.connect();
   await app.sockets[0].drop(1006);
   await app.run("closeNow()");
+  // A different call resets manualClose before the original timer runs.
+  await app.connect();
+  await app.sockets[1].close();
   app.runTimers();
   await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(app.sockets.length, 1);
+  assert.equal(app.sockets.length, 2);
 });
 
 test("an initial admission rejection retries configuration on the same socket only", async () => {

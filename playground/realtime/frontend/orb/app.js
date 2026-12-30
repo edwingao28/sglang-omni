@@ -642,7 +642,10 @@ async function onSocketClosed(activeSocket, activeSession, event) {
   if (!manualClose && !activeSession.sessionId && [1006, 1013].includes(event.code) && initialRetryCount < 3) {
     const delayMs = 500 * (2 ** initialRetryCount++);
     warn("The server is busy. Retrying the connection.");
-    setTimeout(() => connect(true).catch((error) => warn(error.message, true)), delayMs);
+    setTimeout(() => {
+      if (session !== activeSession) return;
+      connect(true).catch((error) => warn(error.message, true));
+    }, delayMs);
     return;
   }
   if (CLOSE_MESSAGES[event.code]) warn(CLOSE_MESSAGES[event.code], true);
