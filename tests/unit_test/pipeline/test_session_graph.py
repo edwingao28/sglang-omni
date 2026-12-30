@@ -409,6 +409,28 @@ async def test_failed_node_open_closes_the_nodes_already_open(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_graph_rollback_continues_after_one_close_fails(tmp_path):
+    names = ["left", "middle", "right"]
+    async with pipeline(tmp_path, names=names) as (coordinator, events, _):
+        coordinator.session_graph = SessionGraph(
+            nodes={
+                "left": SessionNode(stages=("left",), inputs=("input",)),
+                "middle": SessionNode(stages=("middle",), inputs=("left:text",)),
+                "right": SessionNode(stages=("right",), inputs=("middle:text",)),
+            },
+            publish={"right": ("text",)},
+        )
+        coordinator.session_stage_capacities = {name: 1 for name in names}
+        with pytest.raises(RuntimeError, match="open failed"):
+            await coordinator.open_session(
+                OmniRequest(None, {"fail_open": "right", "fail_close_once": "middle"})
+            )
+        closed = {event[1] for event in event_log(events) if event[0] == "close"}
+        assert {"left", "middle"} <= closed
+        assert coordinator.session_owner_reservations == {"middle": 1}
+
+
+@pytest.mark.asyncio
 async def test_a_node_that_ends_fails_the_graph_to_its_reader(tmp_path):
     async with pipeline(tmp_path, names=NODES) as (coordinator, _, _):
         coordinator.session_graph = chain_graph()
