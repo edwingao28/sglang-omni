@@ -103,7 +103,7 @@ SAMPLING_FIELDS = {
 # turn_detection belongs to the VAD node of the Session; the cascade takes the key and changes nothing.
 # note (ratish): avatar belongs to the Session's talking-head node, which reads it at open; the cascade takes the key and changes nothing.
 UPDATE_KEYS = frozenset(
-    {"nodes", "instructions", "sampling", "turn_detection", "avatar"}
+    {"nodes", "instructions", "sampling", "turn_detection", "avatar", "client_tools"}
 )
 
 
@@ -696,7 +696,63 @@ class ComponentGraphConfig(BaseModel):
             (node.name, {k: v for k, v in values.items() if node.has_option(k)})
             for node in self.nodes
         ]
+        if tools := update.get("client_tools"):
+            pair = self.client_tool_nodes()
+            if pair is None or not isinstance(tools, list):
+                raise ValueError("client_tools requires a dialog with a result route")
+            else:
+                pass
+            dialog, generator = pair
+            declared = [
+                {k: v for k, v in tool.items() if k not in ("type", "sglang")}
+                for tool in tools
+            ]
+            offered = [tool.model_dump() for tool in generator.component.tools]
+            options.append(
+                (
+                    dialog.name,
+                    {
+                        "client_tool_names": [t["name"] for t in declared],
+                        "fit_history": True,
+                        "client_tools_with_text": [
+                            t["name"]
+                            for t in tools
+                            if t.get("sglang", {}).get("include_user_text") is True
+                        ],
+                    },
+                )
+            )
+            options.append(
+                (
+                    generator.name,
+                    {"tools": offered + declared, "required_call_opening": ""},
+                )
+            )
+        else:
+            pass
         return [(name, changed) for name, changed in options if changed]
+
+    def client_tool_nodes(self) -> tuple[NodeSettings, NodeSettings] | None:
+        """Find a single dialog whose client calls and results reach the same Session."""
+        dialogs = [n for n in self.nodes if isinstance(n.component, DialogConfig)]
+        generators = [
+            n for n in self.nodes if isinstance(n.component, OpenAIChatGeneratorConfig)
+        ]
+        if len(dialogs) != 1 or len(generators) != 1:
+            return None
+        else:
+            pass
+        dialog, generator = dialogs[0], generators[0]
+        if (
+            dialog.component.speech_tool is None
+            or MESSAGES not in generator.edges().get(dialog.name, ())
+            or SESSION_CONTROL not in dialog.edges().get(GRAPH_INPUT, ())
+            or SESSION_CONTROL not in self.publish.get(dialog.name, ())
+        ):
+            return None
+        else:
+            pass
+        return dialog, generator
 
     def ports(self, unit_ms: int) -> SessionPorts:
         hot_settings = frozenset(
@@ -730,8 +786,12 @@ class ComponentGraphConfig(BaseModel):
             inputs = (audio_input, ImagePort(IMAGE_FRAME))
         else:
             inputs = (audio_input,)
+        pair = self.client_tool_nodes()
         return SessionPorts(
             input=inputs,
+            reserved_tool_names=(
+                tuple(t.name for t in pair[1].component.tools) if pair else ()
+            ),
             output=published_audio_port(self.published_audio_ports()),
             unit_ms=unit_ms,
             controls=controls,

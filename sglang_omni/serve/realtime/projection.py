@@ -233,7 +233,7 @@ def project_output(
             pass
         return server_event
     elif isinstance(event, FunctionCallFinished):
-        return dict(
+        server_event = dict(
             type="response.function_call_arguments.done",
             response_id=event.response_id,
             item_id=event.item_id,
@@ -242,6 +242,11 @@ def project_output(
             name=event.name,
             arguments=event.arguments,
         )
+        if event.user_text is not None:
+            server_event["sglang"] = {"user_text": event.user_text}
+        else:
+            pass
+        return server_event
     elif isinstance(event, UnitDecision):
         server_event = dict(
             type="sglang.unit.decision",

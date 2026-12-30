@@ -10,6 +10,7 @@ from collections import deque
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, ClassVar, Literal
+from uuid import uuid4
 
 from pydantic import Field
 
@@ -26,6 +27,8 @@ from sglang_omni.models.streaming_cascade.base import (
 )
 from sglang_omni.proto.session import TimedChunk
 from sglang_omni.proto.streams import (
+    CLIENT_CALL,
+    CLIENT_RESULT,
     COMMIT,
     EARLY_TRANSCRIPT,
     EARLY_TRANSCRIPT_WITHDRAWN,
@@ -327,6 +330,8 @@ class DialogConfig(ComponentConfig):
     max_history_chars: int = Field(default=MAX_HISTORY_CHARS, gt=0)
     max_text_chars: int = Field(default=16000, gt=0)
     speech_tool: str | None = None
+    client_tool_names: tuple[str, ...] = ()
+    client_tools_with_text: tuple[str, ...] = ()
     fit_history: bool = False
     max_inferences_per_utterance: int = Field(default=4, gt=0)
 
@@ -424,6 +429,9 @@ class Dialog(StreamComponent):
         # The latest turn the client was told about; a prompt after a speech stays unannounced until the model speaks.
         self.announced_turn = 0
         self.should_follow_up = False
+        self.client_calls: dict[str, int] = {}
+        self.client_called_turns: set[int] = set()
+        self.client_result_turn: int | None = None
         self.inference_count = 0
         # Reads the text of the call the model is writing; None between calls.
         self.text_reader: SpokenTextReader | None = None
@@ -471,6 +479,9 @@ class Dialog(StreamComponent):
             self.speech = previous.speech
             self.announced_turn = previous.announced_turn
             self.should_follow_up = previous.should_follow_up
+            self.client_calls = previous.client_calls
+            self.client_called_turns = previous.client_called_turns
+            self.client_result_turn = previous.client_result_turn
             self.inference_count = previous.inference_count
             self.text_reader = previous.text_reader
             self.has_new_instructions = (
@@ -561,6 +572,7 @@ class Dialog(StreamComponent):
             if (
                 self.can_start_reply
                 and not self.waiting
+                and not self.config.client_tool_names
                 and text
                 and self.refusal(text) is None
             ):
@@ -602,6 +614,8 @@ class Dialog(StreamComponent):
                 self.start_speech(
                     tool_calls_of(chunk), chunk.payload.get(REPLY_TRUNCATED) is True
                 )
+        elif control_type(chunk) == CLIENT_RESULT:
+            self.record_client_result(chunk.payload["call_id"], chunk.payload["output"])
         elif control_type(chunk) == TURN_DONE and self.is_reply(chunk):
             if self.speech is not None:
                 self.end_speech(chunk)
@@ -789,6 +803,11 @@ class Dialog(StreamComponent):
         else:
             pass
         assert self.reply is not None
+        for call in calls:
+            if call.name in self.config.client_tool_names:
+                call.id = "call_" + uuid4().hex
+            else:
+                pass
         self.messages.append(
             ChatMessage(
                 role="assistant",
@@ -798,8 +817,22 @@ class Dialog(StreamComponent):
         )
         self.reply = []
         spoken: ToolCall | None = None
-        for call in calls:
-            error = self.speech_call_error(call, spoken is not None)
+        dispatched = False
+        for index, call in enumerate(calls):
+            if call.name in self.config.client_tool_names:
+                if index == 0 and not is_truncated and self.dispatch_client_call(call):
+                    dispatched = True
+                else:
+                    self.messages.append(
+                        tool_message(
+                            call.id,
+                            {"status": "failed", "error": "client call unavailable"},
+                        )
+                    )
+                continue
+            else:
+                pass
+            error = self.speech_call_error(call, spoken is not None or dispatched)
             if error is None:
                 spoken = call
                 self.messages.append(
@@ -814,10 +847,116 @@ class Dialog(StreamComponent):
                     tool_message(call.id, {"status": "failed", "error": error})
                 )
         if spoken is None:
-            self.should_follow_up = True
+            self.should_follow_up = not dispatched
             self.end_silent_inference()
         else:
             self.speak(spoken, is_truncated)
+
+    def dispatch_client_call(self, call: ToolCall) -> bool:
+        """Send only a complete leading call for the current spoken user turn."""
+        assert self.emit is not None
+        if (
+            not isinstance(call.arguments, dict)
+            or len(self.client_calls) >= 16
+            or bool(self.client_called_turns)
+        ):
+            return False
+        else:
+            pass
+        try:
+            arguments = json.dumps(call.arguments, ensure_ascii=False, allow_nan=False)
+        except ValueError:
+            return False
+        if len(arguments) > self.config.max_text_chars:
+            return False
+        else:
+            pass
+        self.client_calls[call.id] = self.reply_turn
+        self.client_called_turns.add(self.reply_turn)
+        self.messages.append(tool_message(call.id, {"status": "pending"}))
+        if self.config.fit_history:
+            fit = self.fit_next_history("")
+            if fit is None:
+                self.messages.pop()
+                self.client_calls.pop(call.id)
+                self.client_called_turns.discard(self.reply_turn)
+                return False
+            else:
+                self.apply_history_fit(*fit)
+        else:
+            pass
+        user_text = None
+        if call.name in self.config.client_tools_with_text:
+            user = next(
+                (entry for entry in reversed(self.messages) if entry.role == "user"),
+                None,
+            )
+            if user is not None:
+                user_text = user.content
+            else:
+                pass
+        else:
+            pass
+        self.announce_turn()
+        self.emit(
+            control_chunk(
+                CLIENT_CALL,
+                turn=self.reply_turn,
+                call_id=call.id,
+                name=call.name,
+                arguments=arguments,
+                user_text=user_text,
+            )
+        )
+        return True
+
+    def record_client_result(self, call_id: str, output: str) -> None:
+        turn = self.client_calls.pop(call_id, None)
+        if turn is None:
+            return
+        else:
+            pass
+        index = next(
+            (
+                i
+                for i in range(len(self.messages) - 1, -1, -1)
+                if self.messages[i].tool_call_id == call_id
+            ),
+            None,
+        )
+        if index is None:
+            return
+        else:
+            pass
+        content = (
+            output
+            if len(output) <= self.config.max_text_chars
+            else '{"status":"failed","error":"client result too large"}'
+        )
+        self.messages[index] = self.messages[index].model_copy(
+            update={"content": content}
+        )
+        if self.config.fit_history:
+            fit = self.fit_next_history("")
+            if fit is None:
+                self.messages[index] = tool_message(
+                    call_id,
+                    {"status": "failed", "error": "client result exceeds context"},
+                )
+                fit = self.fit_next_history("")
+            else:
+                pass
+            if fit is None:
+                return
+            else:
+                self.apply_history_fit(*fit)
+        else:
+            pass
+        if turn == self.reply_turn and not self.waiting and not self.is_user_speaking:
+            self.client_result_turn = turn
+            self.should_follow_up = True
+        else:
+            pass
 
     def announce_turn(self) -> None:
         """Tell the client of a turn it has not heard of, now that the model speaks in it."""
@@ -1326,7 +1465,11 @@ class Dialog(StreamComponent):
             entries = self.messages[start:end]
             calls = {call.id for entry in entries for call in entry.tool_calls or ()}
             results = {entry.tool_call_id for entry in entries if entry.role == "tool"}
-            if calls - results or any(start <= index < end for index in protected):
+            if (
+                calls - results
+                or any(start <= index < end for index in protected)
+                or any(entry.tool_call_id in self.client_calls for entry in entries)
+            ):
                 continue
             else:
                 pass
@@ -1413,6 +1556,8 @@ class Dialog(StreamComponent):
         self.reply = []
         self.reply_style_starts = []
         self.reply_turn = turn
+        self.client_result_turn = None
+        self.client_called_turns.clear()
         self.reply_origin_group_id = origin_group_id
         self.announced_turn = turn
         self.progress = []

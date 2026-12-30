@@ -21,6 +21,8 @@ from sglang_omni.proto.session import (
 )
 from sglang_omni.proto.streams import (
     AUDIO,
+    CLIENT_CALL,
+    CLIENT_RESULT,
     COMMIT,
     CONFIGURE,
     CONFIGURED,
@@ -59,6 +61,7 @@ from sglang_omni.serve.realtime.constants import CLOSE_REASON_INTERNAL
 from sglang_omni.serve.realtime.output import (
     AudioDelta,
     AudioFinished,
+    FunctionCallFinished,
     InputTranscription,
     OutputEvent,
     PlaybackControl,
@@ -146,6 +149,8 @@ def capabilities_of(
         supports_tentative_barge_in=supports_tentative_barge_in,
         supports_client_commit=COMMIT in ports.controls,
         skips_screen_blocks=ports.skips_screen_blocks,
+        accepts_client_tools=bool(ports.reserved_tool_names),
+        reserved_tool_names=ports.reserved_tool_names,
         plugin_output_ports=ports.plugin_output,
         avatar_settings=tuple(
             sorted(
@@ -172,6 +177,10 @@ def session_params(config: SessionConfiguration) -> dict[str, object]:
         ),
     }
     params = {name: value for name, value in settings.items() if value is not None}
+    if config.get("tools"):
+        params["client_tools"] = config["tools"]
+    else:
+        pass
     if "turn_detection" in audio_input:
         turn_detection = audio_input["turn_detection"]
         params["turn_detection"] = (
@@ -243,12 +252,16 @@ class SessionBridge(InteractionAdapter):
             REPLY_PROGRESS: self.on_progress,
             REPLY_HEARD: self.on_heard,
             REPLY_SCREEN: self.on_screen,
+            CLIENT_CALL: self.on_client_call,
         }
         self.session_identity: SessionIdentity | None = None
         self.output_sink: OutputSink | None = None
         self.playback_control_sink: PlaybackControlSink | None = None
         self.output_reader_task: asyncio.Task[None] | None = None
         self.params: dict[str, object] = {}
+        self.pending_calls: set[str] = set()
+        self.issued_calls: set[str] = set()
+        self.call_index = 0
         self.append_lock = asyncio.Lock()
         self.next_input_sequence = 0
         self.input_end_ms = 0.0
@@ -391,6 +404,26 @@ class SessionBridge(InteractionAdapter):
             ),
             should_preempt=True,
         )
+
+    async def answer_call(self, call_id: str, output: str) -> None:
+        if call_id not in self.pending_calls:
+            raise ProtocolError("invalid_request", "no pending call", "item.call_id")
+        else:
+            pass
+        if len(output.encode()) > 16384:
+            raise ProtocolError(
+                "invalid_request", "tool output is too large", "item.output"
+            )
+        else:
+            pass
+        self.pending_calls.remove(call_id)
+        try:
+            await self.append_control(
+                {"type": CLIENT_RESULT, "call_id": call_id, "output": output}
+            )
+        except BaseException:
+            self.pending_calls.add(call_id)
+            raise
 
     async def truncate(self, item_id: str, audio_end_ms: float) -> None:
         if item_id in self.item_turns:
@@ -578,9 +611,38 @@ class SessionBridge(InteractionAdapter):
             self.item_turns[self.response_item_id] = turn
             self.turn_responses[turn] = self.response_id
             self.turn_count += 1
+            self.call_index = 0
             self.response_text = ""
             self.has_audio = False
             return [ResponseStarted(self.response_id)]
+
+    def on_client_call(self, output: OutputChunk) -> list[OutputEvent]:
+        call = output.payload
+        if (
+            self.response_id is None
+            or output.turn != self.response_turn
+            or call["call_id"] in self.issued_calls
+            or not any(
+                t["name"] == call["name"] for t in self.params.get("client_tools", ())
+            )
+        ):
+            return []
+        else:
+            pass
+        self.pending_calls.add(call["call_id"])
+        self.issued_calls.add(call["call_id"])
+        self.call_index += 1
+        return [
+            FunctionCallFinished(
+                self.response_id,
+                "item_" + call["call_id"],
+                self.call_index,
+                call["call_id"],
+                call["name"],
+                call["arguments"],
+                call.get("user_text"),
+            )
+        ]
 
     def on_transcript(self, output: OutputChunk) -> list[OutputEvent]:
         payload = output.payload

@@ -36,6 +36,8 @@ TRANSCRIPT_FORMAT = "transcript"
 TOOL_CALL = "tool_call"
 # {"responses": [{"id": str, "name": str, "response": object}, ...]}
 TOOL_RESPONSE = "tool_response"
+CLIENT_CALL = "client.call"
+CLIENT_RESULT = "client.result"
 SESSION_CONTROL = "session"  # {"type": <control type>, ...}
 SESSION_CONTROL_INTERNAL = (
     "session_internal"  # a control routed between graph nodes, not published
@@ -226,6 +228,7 @@ class SessionPorts:
     skips_screen_blocks: bool = False
     # Note (Junnan Li): Ports of the formats a model package defines and publishes, which the realtime protocol forwards as they are beside its audio.
     plugin_output: tuple[PluginPort, ...] = ()
+    reserved_tool_names: tuple[str, ...] = ()
     # note (BKtensor): Raises ValueError for the settings of a CONFIGURE control the Session's nodes would refuse, so the realtime endpoint can answer the client instead of sending them on.
     settings_check: Callable[[Mapping[str, object]], None] | None = field(
         default=None, compare=False, repr=False
@@ -269,6 +272,7 @@ class SessionPorts:
                 port for port in (self.output, node.output) if port is not None
             ),
             controls=self.controls | node.controls,
+            reserved_tool_names=self.reserved_tool_names or node.reserved_tool_names,
             hot_settings=self.hot_settings | node.hot_settings,
             settings_check=self.settings_check or node.settings_check,
             sampling_parameters=self.sampling_parameters

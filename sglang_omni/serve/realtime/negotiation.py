@@ -1,6 +1,8 @@
 """Validate and negotiate realtime session configuration."""
 
 import copy
+import json
+import re
 from dataclasses import asdict, dataclass
 
 from pydantic import ValidationError
@@ -39,7 +41,10 @@ def admission_fields(
         admission_config.get("audio", {}).get("input", {}).pop("turn_detection", None)
     else:
         pass
-    admission_config.pop("tools", None)
+    if not capabilities.reserved_tool_names:
+        admission_config.pop("tools", None)
+    else:
+        pass
     admission_config.pop("tool_choice", None)
     if capabilities.supports_instruction_updates:
         admission_config.pop("instructions", None)
@@ -115,6 +120,25 @@ class SessionNegotiation:
             raise ProtocolError(
                 "not_applicable", "tool choice is unavailable", "session.tool_choice"
             )
+        else:
+            pass
+        if self.capabilities.reserved_tool_names:
+            tools = candidate.get("tools", [])
+            names = [tool["name"] for tool in tools]
+            if (
+                len(tools) > 32
+                or len(names) != len(set(names))
+                or set(names).intersection(self.capabilities.reserved_tool_names)
+                or any(not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name) for name in names)
+                or len(json.dumps(tools)) > 65536
+            ):
+                raise ProtocolError(
+                    "invalid_request",
+                    "invalid or conflicting client tools",
+                    "session.tools",
+                )
+            else:
+                pass
         else:
             pass
         self.validate_audio(candidate)

@@ -255,11 +255,16 @@ class SessionExtension(TypedDict, total=False):
     post_audio_instructions: str
 
 
+class FunctionToolExtension(TypedDict, total=False):
+    include_user_text: Annotated[bool, Field(strict=True)]
+
+
 class FunctionTool(TypedDict, total=False):
     type: Required[Literal["function"]]
     name: Required[str]
     description: str
     parameters: dict[str, object]
+    sglang: FunctionToolExtension
 
 
 class SessionConfiguration(TypedDict, total=False):
@@ -297,6 +302,8 @@ class GrantedCapabilities(TypedDict, total=False):
     tail_policy: TailPolicy
     supports_server_interrupt: bool
     supports_truncate: bool
+    supports_client_tools: bool
+    supports_client_tool_user_text: bool
     supports_cancel: bool
     supports_resume: bool
     supports_natural_finish: bool
