@@ -137,11 +137,12 @@ export function currentCaptionWord(reply) {
 
 export class DuplexSession {
   // transport(event) sends one JSON-serialisable client event; now() returns ms.
-  constructor({ transport, now, outputModalities = ["audio"], instructions = "", extension = null, turnDetection = null, listeners = {} }) {
+  constructor({ transport, now, outputModalities = ["audio"], instructions = "", tools = null, extension = null, turnDetection = null, listeners = {} }) {
     this.transport = transport;
     this.now = now;
     this.outputModalities = outputModalities;
     this.instructions = instructions;
+    this.tools = tools;
     this.extension = extension;
     this.turnDetection = turnDetection;
     this.listeners = listeners;
@@ -450,6 +451,7 @@ export class DuplexSession {
         this.sessionId = event.session && event.session.id;
         this.state = "negotiating";
         const session = { output_modalities: this.outputModalities };
+        if (this.tools) session.tools = this.tools;
         if (this.instructions) session.instructions = this.instructions;
         if (this.turnDetection) session.audio = { input: { turn_detection: this.turnDetection } };
         if (this.extension && Object.keys(this.extension).length) session.sglang = this.extension;

@@ -8,7 +8,7 @@ import { Orb } from "./orb.js";
 import { Settings } from "./settings.js";
 import { CascadeTimeline } from "./timeline.js";
 import { initInterruptFade } from "./interrupt_fade.js";
-import { mountPublicTools } from "./public_tools.js";
+import { mountPublicTools, voiceToolOptions } from "./public_tools.js";
 
 // Keep the production reserve unless a playback comparison explicitly selects a lower one.
 function playbackJitterMs(search) {
@@ -140,6 +140,7 @@ const capabilitiesUrl = window.DEMO_CAPABILITIES_URL || (window.DEMO_WS_URL || "
 const settings = new Settings(ui, { capabilitiesUrl, defaultInstructions: window.DEMO_INSTRUCTIONS || "", offersTextOnly: false });
 const darkQuery = matchMedia("(prefers-color-scheme: dark)");
 const publicTools = window.DEMO_PUBLIC_TOOLS ? mountPublicTools() : null;
+let lookups = null;
 
 // Deployment-specific text comes from config.js, so one page serves any duplex model.
 if (window.DEMO_MODEL_NAME) {
@@ -697,6 +698,8 @@ async function connect() {
   if (connecting || isOpen()) return;
   if (!window.DEMO_WS_URL) throw new Error("This page is not configured with a server address.");
   connecting = true;
+  lookups?.close();
+  lookups = null;
   publicTools?.clear();
   await stopInput();
   await playbackTransition.catch(() => {});
@@ -721,19 +724,28 @@ async function connect() {
   try {
     // Open playback inside the click so Chrome's autoplay policy lets it run.
     await ensurePlayback(playbackRate);
+    let capabilities = settings.capabilities;
+    if (publicTools && !capabilities) {
+      const response = await fetch(capabilitiesUrl, { cache: "no-store" });
+      if (!response.ok) throw new Error("The model is not ready yet. Try starting the call again.");
+      capabilities = await response.json();
+    }
     activeSocket = new WebSocket(wsUrl());
     socket = activeSocket;
     const options = settings.sessionOptions();
+    const voice = publicTools ? voiceToolOptions(options, capabilities) : {};
     const activeSession = new DuplexSession({
       transport: (event) => activeSocket.send(JSON.stringify(event)),
       now: () => performance.now(),
       outputModalities: options.outputModalities,
-      instructions: options.instructions,
+      instructions: voice.instructions ?? options.instructions,
+      tools: voice.tools,
       extension: options.extension,
       turnDetection: options.turnDetection,
       listeners: sessionListeners(),
     });
     session = activeSession;
+    lookups = voice.tools ? publicTools.beginVoice(activeSession) : null;
     lastSession = activeSession;
     ui.traceBtn.hidden = false;
     eventChain = Promise.resolve();
@@ -750,14 +762,19 @@ async function connect() {
         const event = JSON.parse(message.data);
         if (receivedMs !== undefined) timeline.receive(event, receivedMs);
         activeSession.handle(event, receivedMs);
+        lookups?.handle(event);
       }).catch((error) => warn(`Server event: ${error.message}`));
     });
     activeSocket.addEventListener("error", () => {
       if (socket !== activeSocket) return;
+      lookups?.close();
+      lookups = null;
       warn("Could not reach the demo server. It may be offline; please try again later.", true);
     });
     activeSocket.addEventListener("close", async (event) => {
       if (socket !== activeSocket) return;
+      lookups?.close();
+      lookups = null;
       publicTools?.clear();
       endPause();
       connecting = false;
@@ -908,6 +925,8 @@ async function resumeCall() {
 }
 
 async function closeNow() {
+  lookups?.close();
+  lookups = null;
   publicTools?.clear();
   session?.dismissScreen();
   await stopInput();
