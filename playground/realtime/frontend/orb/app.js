@@ -709,6 +709,12 @@ async function resumeConnection(activeSession) {
     resumeAttemptActive = false;
   }
   if (session !== activeSession) return;
+  if (manualClose) {
+    connecting = false;
+    hangupOnResume = false;
+    setButtons();
+    return;
+  }
   connecting = false;
   activeSession.resumeToken = null;
   activeSession.state = "error";
@@ -792,6 +798,7 @@ async function closeNow() {
   const activeSession = session;
   const activeSocket = socket;
   if (activeSession?.canResume && connecting) {
+    manualClose = true;
     hangupOnResume = true;
     if (playbackNode) playbackNode.port.postMessage({ type: "clear" });
     setButtons();
