@@ -81,7 +81,12 @@ def smplx_body_asset(path: Path) -> bytes:
     )
 
 
-def create_app(api_base: str) -> web.Application:
+def create_app(api_base: str, *, public_tools: bool = False) -> web.Application:
+    if public_tools:
+        try:
+            from playground.cascade.lookups import lookup
+        except ModuleNotFoundError:
+            from lookups import lookup
     app = web.Application()
 
     async def capabilities(request: web.Request) -> web.Response:
@@ -144,7 +149,40 @@ def create_app(api_base: str) -> web.Application:
         return browser
 
     async def index(request: web.Request) -> web.FileResponse:
-        return web.FileResponse(FRONTEND / "orb" / "index.html")
+        return web.FileResponse(
+            FRONTEND / "orb" / "index.html",
+            headers={"X-Frame-Options": "DENY"} if public_tools else None,
+        )
+
+    async def public_lookup(request: web.Request) -> web.Response:
+        # Only a page served by this local playground may submit a question.
+        if request.headers.get("Origin") != f"{request.scheme}://{request.host}":
+            raise web.HTTPForbidden()
+        if request.content_type != "application/json":
+            raise web.HTTPUnsupportedMediaType()
+        try:
+            payload = await request.json()
+        except (ValueError, UnicodeError) as error:
+            raise web.HTTPBadRequest() from error
+        text = payload.get("text") if isinstance(payload, dict) else None
+        if not isinstance(text, str) or not 1 <= len(text) <= 200:
+            raise web.HTTPBadRequest()
+        language = payload.get("language")
+        if language not in (None, "en", "zh"):
+            raise web.HTTPBadRequest()
+        try:
+            answer = await lookup(text, language, payload.get("context"))
+        except ValueError as error:
+            raise web.HTTPBadRequest() from error
+        return web.json_response(answer, headers={"Cache-Control": "no-store"})
+
+    async def config_with_public_tools(request: web.Request) -> web.Response:
+        config = (FRONTEND / "orb" / "config.js").read_text()
+        return web.Response(
+            text=f"{config}window.DEMO_PUBLIC_TOOLS = true;\n",
+            content_type="application/javascript",
+            headers={"Cache-Control": "no-store"},
+        )
 
     async def shared_module(request: web.Request) -> web.FileResponse:
         return web.FileResponse(SHARED_MODULES / request.match_info["name"])
@@ -172,6 +210,9 @@ def create_app(api_base: str) -> web.Application:
     app.router.add_get("/orb", index)
     # Note (ruoyu): aiohttp matches routes in the order they are added, so this must come before the static mount.
     app.router.add_get(r"/static/orb/{name:settings\.js|camera\.js}", shared_module)
+    if public_tools:
+        app.router.add_get("/static/orb/config.js", config_with_public_tools)
+        app.router.add_post("/lookup", public_lookup)
     app.router.add_static("/static/", FRONTEND)
     return app
 
@@ -182,5 +223,16 @@ if __name__ == "__main__":
     parser.add_argument("--api-base", default="http://127.0.0.1:8000")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8080)
+    parser.add_argument(
+        "--public-tools",
+        action="store_true",
+        help="Enable local, read-only public lookups",
+    )
     args = parser.parse_args()
-    web.run_app(create_app(args.api_base.rstrip("/")), host=args.host, port=args.port)
+    if args.public_tools and args.host not in ("127.0.0.1", "localhost"):
+        parser.error("--public-tools requires a local --host")
+    web.run_app(
+        create_app(args.api_base.rstrip("/"), public_tools=args.public_tools),
+        host=args.host,
+        port=args.port,
+    )
