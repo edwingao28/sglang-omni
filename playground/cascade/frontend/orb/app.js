@@ -8,6 +8,7 @@ import { Orb } from "./orb.js";
 import { Settings } from "./settings.js";
 import { CascadeTimeline } from "./timeline.js";
 import { initInterruptFade } from "./interrupt_fade.js";
+import { mountPublicTools } from "./public_tools.js";
 
 // Keep the production reserve unless a playback comparison explicitly selects a lower one.
 function playbackJitterMs(search) {
@@ -119,6 +120,7 @@ const capabilitiesUrl = window.DEMO_CAPABILITIES_URL || (window.DEMO_WS_URL || "
 // and a barge-in truncates at 0 ms.
 const settings = new Settings(ui, { capabilitiesUrl, defaultInstructions: window.DEMO_INSTRUCTIONS || "", offersTextOnly: false });
 const darkQuery = matchMedia("(prefers-color-scheme: dark)");
+const publicTools = window.DEMO_PUBLIC_TOOLS ? mountPublicTools() : null;
 
 // Deployment-specific text comes from config.js, so one page serves any duplex model.
 if (window.DEMO_MODEL_NAME) {
@@ -657,6 +659,7 @@ async function connect() {
   if (connecting || isOpen()) return;
   if (!window.DEMO_WS_URL) throw new Error("This page is not configured with a server address.");
   connecting = true;
+  publicTools?.clear();
   await stopInput();
   stopCamera();
   sessionStart = null;
@@ -714,6 +717,7 @@ async function connect() {
     });
     activeSocket.addEventListener("close", async (event) => {
       if (socket !== activeSocket) return;
+      publicTools?.clear();
       connecting = false;
       socket = null;
       activeSession.dismissScreen();
@@ -803,6 +807,7 @@ async function stopInput() {
 }
 
 async function closeNow() {
+  publicTools?.clear();
   session?.dismissScreen();
   await stopInput();
   if (playbackNode) playbackNode.port.postMessage({ type: "clear" });

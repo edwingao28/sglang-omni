@@ -161,6 +161,15 @@
     .row select { flex: 1; }
     .text-btn { border: 1px solid var(--border); background: var(--btn); color: var(--text); border-radius: 10px; padding: 7px 12px; font-size: .82rem; cursor: pointer; white-space: nowrap; }
     .text-btn:hover:not(:disabled) { background: var(--btn-hover); }
+    .tools-dialog { width: min(560px, calc(100% - 24px)); max-height: 75dvh; padding: 20px; border: 1px solid var(--border); border-radius: 16px; background: var(--surface); color: var(--text); box-shadow: var(--shadow); }
+    .tools-dialog::backdrop { background: rgba(0, 0, 0, .45); }
+    .tools-dialog header { display: flex; align-items: center; justify-content: space-between; }
+    .tools-dialog h2 { margin: 0; font-size: 1rem; }
+    .tools-dialog p { color: var(--muted); font-size: .85rem; line-height: 1.5; }
+    .tools-dialog form { display: flex; gap: 8px; }
+    .tools-dialog input { flex: 1; min-width: 0; padding: 10px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg); color: var(--text); font: inherit; }
+    .tools-dialog pre { max-height: 40dvh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .tools-dialog small { display: block; margin: 8px 0; color: var(--muted); overflow-wrap: anywhere; }
     .panel details summary { cursor: pointer; font-size: .82rem; color: var(--muted); }
     .panel details[open] summary { margin-bottom: 10px; }
     .panel details > div { display: flex; flex-direction: column; gap: 10px; }
@@ -208,6 +217,7 @@
       <button id="transcriptBtn" class="icon-btn" type="button" title="Transcript" aria-label="Show transcript" aria-controls="sheet" aria-expanded="false" hidden>
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 12h16M4 18h10"/></svg>
       </button>
+      <button id="toolsBtn" class="text-btn" type="button" aria-controls="toolsDialog" hidden>Tools</button>
       <button id="timelineBtn" class="icon-btn" type="button" title="Timeline" aria-label="Show debug timeline" aria-controls="timelinePanel" aria-expanded="false">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5v14h16M7 10h4m1 3h5m-3 3h6"/></svg>
       </button>
@@ -348,6 +358,15 @@
       </table>
     </div>
   </section>
+
+  <dialog id="toolsDialog" class="tools-dialog" aria-label="Public tools">
+    <header><h2>Public tools</h2><button id="toolsClose" class="text-btn" type="button">Close</button></header>
+    <p>Ask about weather, world time, arithmetic, unit conversion, H100/H200 specifications, or an encyclopedia topic. City names and topics go to public sources.</p>
+    <form id="lookupForm"><input id="lookupQuestion" maxlength="200" aria-label="Public question" placeholder="Ask a public question"><button class="text-btn" type="submit">Look up</button></form>
+    <pre id="lookupResult" aria-live="polite"></pre>
+    <small id="lookupSource"></small>
+    <button id="lookupCancel" class="text-btn" type="button">Cancel pending lookup</button>
+  </dialog>
 
   <script src="config.js"></script>
   <script type="module" src="app.js"></script>
