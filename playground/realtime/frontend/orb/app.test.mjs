@@ -320,13 +320,15 @@ test("replayed cancellation drops unplayed audio before playback restarts", asyn
 });
 
 test("hangup during a reconnect closes the resumed session before microphone restart", async () => {
-  const app = createApp({ search: "?token=owner-a", pageConfig: { capabilities: { supports_resume: true } }, sessionOptions: { outputModalities: ["audio"] } });
+  const app = createApp({ search: "?token=owner-a", microphone: true, pageConfig: { capabilities: { supports_resume: true } }, sessionOptions: { outputModalities: ["audio"] } });
   await app.connect();
   const first = app.sockets.at(-1);
   first.open();
   first.receive({ type: "session.updated", session: { sglang: { granted: { supports_resume: true, native_unit_ms: 1000, interaction: "native", input_audio_format: { rate: 16000 }, output_audio_format: { rate: 24000 } } } } });
   first.receive({ type: "session.resume_ready", session_id: "test-session", resume_token: "old-secret", resume_grace_ms: 30000 });
   await app.settled();
+  await app.captureReady;
+  const microphoneRequests = app.microphoneRequests;
   await first.drop();
   const resumed = app.sockets.at(-1);
   await app.run("closeNow()");
@@ -336,6 +338,13 @@ test("hangup during a reconnect closes the resumed session before microphone res
   await app.settled();
   assert.equal(resumed.sent.at(-1).type, "session.close");
   assert.equal(app.session.state, "closing");
+  resumed.receive({ type: "session.closed", reason: "user" });
+  await app.settled();
+  await resumed.close();
+  app.runTimers();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(app.sockets.length, 2);
+  assert.equal(app.microphoneRequests, microphoneRequests);
 });
 
 test("initial handshake capacity retries are bounded", async () => {
