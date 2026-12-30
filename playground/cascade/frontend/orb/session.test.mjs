@@ -405,16 +405,38 @@ test("a local interrupt cancels the open reply of a turn-based server only", () 
   session.cancelReply();
   assert.equal(cancels(), 0);
   session.handle({ type: "response.created", response: { id: "resp_0" } });
+  session.handle({ type: "response.output_audio_transcript.delta", response_id: "resp_0", delta: "Seen" });
   session.cancelReply();
   assert.equal(cancels(), 1);
+  // The socket can deliver a queued delta before the player acknowledges the cut.
+  session.handle({ type: "response.output_audio_transcript.delta", response_id: "resp_0", delta: " stale" });
+  assert.equal(session.reply("resp_0").text, "Seen");
   session.handle({ type: "response.done", response: { id: "resp_0", status: "cancelled" } });
   session.cancelReply();
   assert.equal(cancels(), 1);
+  session.handle({ type: "response.created", response: { id: "resp_1" } });
+  session.handle({ type: "response.output_audio_transcript.delta", response_id: "resp_1", delta: "Fresh" });
+  assert.equal(session.transcript, "Seen\nFresh");
 
   const native = openGranted("native");
   native.session.handle({ type: "response.created", response: { id: "resp_0" } });
   native.session.cancelReply();
   assert.equal(native.cancels(), 0);
+  native.session.handle({ type: "response.output_audio_transcript.delta", response_id: "resp_0", delta: "Live" });
+  assert.equal(native.session.transcript, "Live");
+});
+
+test("a server stop closes only its reply's transcript and leaves the playback clock running", () => {
+  const { session } = openGranted("turn_based");
+  session.handle({ type: "response.created", response: { id: "reply" } });
+  session.handle({ type: "sglang.output.pause", response_id: "reply" });
+  session.handle({ type: "sglang.output.resume", response_id: "reply" });
+  session.handle({ type: "response.output_audio_transcript.delta", response_id: "reply", delta: "Kept" });
+  session.handle({ type: "sglang.output.stop", response_id: "reply" });
+  session.handle({ type: "response.output_audio_transcript.delta", response_id: "reply", delta: " stale" });
+  session.played("reply", 125, true);
+  assert.equal(session.reply("reply").playedMs, 125);
+  assert.equal(session.transcript, "Kept");
 });
 
 test("forced alignment waits for actual word boundaries after the span estimate", () => {

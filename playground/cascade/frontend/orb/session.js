@@ -297,7 +297,15 @@ export class DuplexSession {
   // A tool result can reach the server before the browser sees the reply open.
   cancelReply(awaitingToolSpeech = false) {
     if (this.state !== "ready" || !this.turnBased) return;
-    if (this.responseOpen || (awaitingToolSpeech && this.granted.supports_cancel)) this.send("response.cancel");
+    if (!this.responseOpen && !(awaitingToolSpeech && this.granted.supports_cancel)) return;
+    this.stopTranscript(this.responseId);
+    this.send("response.cancel");
+  }
+
+  // Stop can overtake queued text. Let the player report its final position separately.
+  stopTranscript(responseId) {
+    const reply = this.reply(responseId);
+    if (reply) reply.transcriptStopped = true;
   }
 
   get turnBased() {
@@ -497,7 +505,7 @@ export class DuplexSession {
       case "response.created":
         this.responseOpen = true;
         this.responseId = (event.response && event.response.id) || null;
-        this.replies.set(this.responseId, { text: "", screen: "", itemId: null, progress: [], playedMs: 0, queuedMs: 0, captionEnd: 0, stopped: false, status: null, keptEnd: null });
+        this.replies.set(this.responseId, { text: "", screen: "", itemId: null, progress: [], playedMs: 0, queuedMs: 0, captionEnd: 0, stopped: false, transcriptStopped: false, status: null, keptEnd: null });
         this.lastReplyId = this.responseId;
         this.screenReplyId = this.responseId;
         if (this.replies.size > MAX_REPLIES_KEPT) this.replies.delete(this.replies.keys().next().value);
@@ -512,11 +520,14 @@ export class DuplexSession {
         this.emit("audio", { bytes, responseId: event.response_id || this.responseId, receivedMs });
         break;
       }
+      case "sglang.output.stop":
+        if (this.turnBased) this.stopTranscript(event.response_id);
+        break;
       case "response.output_text.delta":
       case "response.output_audio_transcript.delta": {
         const reply = this.reply(event.response_id || this.responseId);
-        // A reply cut before playback has no audible text to add to the transcript.
-        if (reply?.stopped && reply.playedMs === 0) break;
+        // A reply can also be cut before playback while its lookup is still pending.
+        if (reply?.transcriptStopped || (reply?.stopped && reply.playedMs === 0)) break;
         this.transcript += event.delta || "";
         if (reply) {
           reply.text += event.delta || "";
