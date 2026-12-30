@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Awaitable, Callable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from typing import Literal, Protocol, get_args
 
 from sglang_omni.pipeline.types import SessionIdleTimeoutError, SessionOutputBudgetError
@@ -13,6 +13,7 @@ from sglang_omni.proto.avatar import AvatarSetting
 from sglang_omni.proto.session import (
     DEFAULT_IDLE_TIMEOUT_S,
     DEFAULT_SESSION_UPDATE_TIMEOUT_S,
+    SessionLimits,
 )
 from sglang_omni.proto.streams import PluginPort
 from sglang_omni.serve.realtime.constants import (
@@ -406,3 +407,32 @@ class InteractionAdapter:
 
 class AdapterFactory(Protocol):
     def __call__(self) -> InteractionAdapter: ...
+
+
+@dataclass(frozen=True)
+class RealtimeDeployment:
+    capabilities: Capabilities
+    adapter_factory: AdapterFactory
+    limits: RuntimeLimits = field(default_factory=RuntimeLimits)
+    session_limits: SessionLimits = field(default_factory=SessionLimits)
+    max_connections: int = 128
+    # note (Junnan Li): called once with the warmup timeout in seconds, before the server reports ready.
+    warmup: Callable[[float], Awaitable[None]] | None = None
+    resume_enabled: bool = False
+    resume_grace_s: float = 30
+    max_resume_log_bytes: int = 4 * 1024 * 1024
+    max_resume_log_events: int = 256
+
+    def __post_init__(self) -> None:
+        if type(self.max_connections) is not int or self.max_connections < 1:
+            raise ValueError("max_connections must be a positive integer")
+        else:
+            pass
+        if not math.isfinite(self.resume_grace_s) or self.resume_grace_s <= 0:
+            raise ValueError("resume_grace_s must be finite and positive")
+        else:
+            pass
+        if self.max_resume_log_bytes < 1024 or self.max_resume_log_events < 1:
+            raise ValueError("resume log limits must be positive")
+        else:
+            pass

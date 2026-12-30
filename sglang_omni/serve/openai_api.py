@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import logging
 import time
@@ -1940,6 +1941,26 @@ def session_readiness_denial(app: FastAPI) -> JSONResponse | None:
         return realtime_unavailable_response("instance is not ready")
 
 
+def resume_owner_digest(websocket: WebSocket) -> bytes | None:
+    user = websocket.scope.get("user")
+    if user is not None:
+        if not user.is_authenticated:
+            return None
+        else:
+            # Starlette's SimpleUser has a username but no identity implementation.
+            try:
+                identity = user.identity
+            except (AttributeError, NotImplementedError):
+                identity = getattr(user, "username", None)
+            key = f"user:{identity}" if identity else None
+    else:
+        credential = websocket.headers.get(
+            "authorization"
+        ) or websocket.query_params.get("token")
+        key = f"credential:{credential}" if credential else None
+    return hashlib.sha256(key.encode("utf-8")).digest() if key else None
+
+
 def register_realtime(app: FastAPI) -> None:
     """Mount the OpenAI-compatible WebSocket Realtime endpoint."""
     from sglang_omni.audio.smart_turn import load_smart_turn
@@ -1981,6 +2002,7 @@ def register_realtime(app: FastAPI) -> None:
                 return {
                     "model": model_name,
                     **deployment.capabilities.to_granted_capabilities(),
+                    "supports_resume": deployment.resume_enabled,
                     "limits": asdict(deployment.limits),
                 }
 
@@ -1989,19 +2011,59 @@ def register_realtime(app: FastAPI) -> None:
 
     @app.websocket("/v1/realtime")
     async def realtime(websocket: WebSocket) -> None:
+        resume_session_id = websocket.query_params.get("resume_session_id")
         denial = session_readiness_denial(app)
         if denial is not None:
             await websocket.send_denial_response(denial)
+        elif (
+            resume_session_id is not None or websocket.query_params.get("resume") == "1"
+        ) and "origin" in websocket.headers:
+            await websocket.close(code=1008)
+        elif deployment is not None and (
+            "session_id" in websocket.query_params
+            or websocket.query_params.get("model", model_name) != model_name
+        ):
+            await websocket.close(code=1008)
+        elif resume_session_id is not None:
+            await websocket.accept()
+            try:
+                request = await asyncio.wait_for(websocket.receive_json(), 5)
+                session = await manager.resume(
+                    resume_session_id,
+                    websocket,
+                    resume_owner_digest(websocket),
+                    request,
+                )
+            except WebSocketDisconnect:
+                return
+            except (ValueError, TypeError, asyncio.TimeoutError):
+                await websocket.send_json(
+                    {
+                        "type": "error",
+                        "sglang": {"fatal": True},
+                        "error": {
+                            "code": "resume_unavailable",
+                            "message": "This session cannot be resumed; start a new conversation.",
+                        },
+                    }
+                )
+                await websocket.close(code=1008)
+            else:
+                keep = False
+                try:
+                    keep = await session.run()
+                except WebSocketDisconnect:
+                    keep = True
+                finally:
+                    with anyio.CancelScope(shield=True):
+                        await manager.finish_connection(session, websocket, keep)
         elif deployment is not None and len(manager.sessions) >= (
             deployment.max_connections
         ):
             await websocket.send_denial_response(
                 realtime_unavailable_response("connection capacity exhausted")
             )
-        elif deployment is not None and (
-            "session_id" in websocket.query_params
-            or websocket.query_params.get("model", model_name) != model_name
-        ):
+        elif websocket.query_params.get("resume", "0") not in {"0", "1"}:
             await websocket.close(code=1008)
         else:
             # Note (Junnan Li): Open before accept; a shared deployment counts the connection before the upgrade yields.
@@ -2009,6 +2071,12 @@ def register_realtime(app: FastAPI) -> None:
                 session = manager.open(
                     websocket,
                     intent=websocket.query_params.get("intent", "conversation"),
+                    resume_requested=websocket.query_params.get("resume") == "1",
+                    owner_digest=(
+                        resume_owner_digest(websocket)
+                        if websocket.query_params.get("resume") == "1"
+                        else None
+                    ),
                 )
             except ValueError as exc:
                 await websocket.accept()
@@ -2017,22 +2085,28 @@ def register_realtime(app: FastAPI) -> None:
                         "type": "error",
                         "error": {
                             "type": "invalid_request_error",
-                            "code": "unsupported_realtime_intent",
+                            "code": (
+                                "resume_unavailable"
+                                if websocket.query_params.get("resume") == "1"
+                                else "unsupported_realtime_intent"
+                            ),
                             "message": str(exc),
                         },
                     }
                 )
                 await websocket.close(code=1008)
             else:
+                keep = False
                 try:
                     await websocket.accept()
-                    await session.run()
+                    keep = bool(await session.run())
                 except WebSocketDisconnect:
                     logger.info(
                         f"Realtime client left during a send: {session.session_id}"
                     )
                 finally:
-                    await manager.close(session.session_id)
+                    with anyio.CancelScope(shield=True):
+                        await manager.finish_connection(session, websocket, keep)
 
 
 def speech_generation_failure_response(

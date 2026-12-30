@@ -156,3 +156,5 @@ def test_realtime_deployment_admits_one_connection_per_session_slot() -> None:
     deployment = build_realtime_deployment(Mock(), config)
     assert deployment.max_connections == 256
     assert deployment.session_limits == config.session_limits()
+    assert deployment.max_resume_log_events == 2048
+    assert deployment.max_resume_log_bytes == 4 * 1024 * 1024

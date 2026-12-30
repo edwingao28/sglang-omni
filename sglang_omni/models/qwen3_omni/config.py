@@ -640,6 +640,7 @@ class Qwen3OmniSessionPipelineConfig(AudioSessionPipelineConfig):
         "sglang_omni.models.qwen3_omni.realtime.build_realtime_deployment"
     )
     max_sessions: int = Field(ge=1)
+    realtime_resume_enabled: bool = False
     # The audio the dialog holds for one user turn before speech.stopped or a commit ends it; a client that never ends a turn is cut here.
     max_utterance_seconds: float = Field(default=60, gt=0)
     # Finished utterances waiting behind the turn being answered; a client that keeps committing without listening is cut here.
