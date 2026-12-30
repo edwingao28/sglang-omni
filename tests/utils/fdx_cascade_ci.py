@@ -13,7 +13,7 @@ from collections import Counter
 from pathlib import Path
 from unittest.mock import patch
 
-from huggingface_hub import snapshot_download
+from huggingface_hub import constants, snapshot_download
 from pydantic import JsonValue
 
 from benchmarks.duplex.fdb.common import REPO_ROOT, load_settings
@@ -91,7 +91,12 @@ def run_cascade_fdx_ci(
         receipt_dir.mkdir(parents=True)
 
     items_dir = Path(
-        snapshot_download(ITEMS_REPO, repo_type="dataset", revision=ITEMS_REVISION)
+        snapshot_download(
+            ITEMS_REPO,
+            repo_type="dataset",
+            revision=ITEMS_REVISION,
+            local_files_only=constants.HF_HUB_OFFLINE,
+        )
     )
     items_path = items_dir / "items.jsonl"
     items = load_items(items_path)
@@ -124,6 +129,7 @@ def run_cascade_fdx_ci(
             model_id: Path(
                 snapshot_download(
                     model_id,
+                    local_files_only=constants.HF_HUB_OFFLINE,
                     revision=(
                         settings.model_revision
                         if model_id == settings.engine.model_id

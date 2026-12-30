@@ -139,6 +139,20 @@ def test_cascade_round_must_be_fresh(tmp_path: Path) -> None:
             run_cascade_fdx_ci(tmp_path, "priority", "previous", 8)
 
 
+def test_cascade_offline_reads_only_the_staged_snapshot(tmp_path: Path) -> None:
+    """A pinned revision can still trigger a Hub listing on an offline runner."""
+    with (
+        patch("huggingface_hub.constants.HF_HUB_OFFLINE", True),
+        patch(
+            "tests.utils.fdx_cascade_ci.snapshot_download",
+            side_effect=FileNotFoundError("unstaged dataset"),
+        ) as download,
+    ):
+        with pytest.raises(FileNotFoundError, match="unstaged dataset"):
+            run_cascade_fdx_ci(tmp_path, "priority", "offline", 8)
+    assert download.call_args.kwargs.get("local_files_only") is True
+
+
 def test_cascade_round_checks_completed_attempts_by_item_and_repeat(
     tmp_path: Path,
 ) -> None:
