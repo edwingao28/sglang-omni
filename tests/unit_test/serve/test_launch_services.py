@@ -378,10 +378,26 @@ async def test_a_reused_service_is_not_held_to_the_callers_devices(
         ) as services:
             assert services.started == []
         monkeypatch.setenv("SGLANG_OMNI_REQUIRE_FRESH_SERVICES", "1")
-        with pytest.raises(RuntimeError, match=f"already serving on :{port}"):
+        with pytest.raises(RuntimeError, match=f"Cannot start .* on :{port}"):
             async with ServiceProcesses([reused], service_startup_policy=policy):
                 pytest.fail("calibration reused an unrelated service")
         assert is_serving(port)
+
+
+@pytest.mark.asyncio
+async def test_a_warming_listener_cannot_pass_as_a_fresh_service(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    port = free_port()
+    async with ServiceProcesses([fake_service("warming", port)]):
+        monkeypatch.setenv("SGLANG_OMNI_REQUIRE_FRESH_SERVICES", "1")
+        readiness = iter([False, True])
+        monkeypatch.setattr(
+            services_module, "is_serving", lambda port: next(readiness, True)
+        )
+        with pytest.raises(RuntimeError, match=f"Cannot start .* on :{port}"):
+            async with ServiceProcesses([fake_service("new", port, delay_s=3)]):
+                pytest.fail("accepted a warming listener before the new child bound")
 
 
 @pytest.mark.asyncio

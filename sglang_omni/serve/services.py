@@ -6,6 +6,7 @@ import logging
 import math
 import os
 import signal
+import socket
 import subprocess
 import time
 import urllib.error
@@ -268,13 +269,17 @@ class ServiceProcesses:
 
     async def start(self, service: ServiceConfig) -> None:
         service_start_seconds = time.monotonic()
-        if await asyncio.to_thread(is_serving, service.port):
-            if os.environ.get("SGLANG_OMNI_REQUIRE_FRESH_SERVICES") == "1":
+        if os.environ.get("SGLANG_OMNI_REQUIRE_FRESH_SERVICES") == "1":
+            # A listener can become healthy while the new child is still loading.
+            try:
+                with socket.socket() as probe:
+                    probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    probe.bind(("127.0.0.1", service.port))
+            except OSError as exc:
                 raise RuntimeError(
-                    f"Cannot start {service.name!r} because a service is already serving on :{service.port}"
-                )
-            else:
-                pass
+                    f"Cannot start {service.name!r} on :{service.port}: {exc}"
+                ) from exc
+        elif await asyncio.to_thread(is_serving, service.port):
             elapsed_seconds = time.monotonic() - service_start_seconds
             self.startup_timings[service.name] = ServiceStartupTiming(
                 name=service.name,
