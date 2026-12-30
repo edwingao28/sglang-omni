@@ -2998,6 +2998,13 @@ async def test_canonical_interrupt_fences_at_ingress_and_uses_the_original_contr
 ) -> None:
     runner = NodeOutputsRunner([])
     graph, dialog = output_control_runtime(runner, max_output_chunks=4)
+    graph.graph = replace(
+        graph.graph,
+        publish={
+            **graph.graph.publish,
+            "speaker": (PCM16, SESSION_CONTROL, TEXT_DELTA),
+        },
+    )
     leave_graph_open(monkeypatch, runner)
     notifications: list[TimedChunk] = []
     runner.set_output_control_sink(graph.session_identity, notifications.append)
@@ -3066,7 +3073,8 @@ async def test_canonical_interrupt_fences_at_ingress_and_uses_the_original_contr
     assert graph.output_bytes == 52
 
     presented_audio = speaker_audio(1, 100)
-    runner.node_outputs = [presented_audio]
+    late_caption = reply_output(TEXT_DELTA, {"text": "old reply"}, 1)
+    runner.node_outputs = [presented_audio, late_caption]
     await runner.route_graph_outputs(graph, "speaker")
     assert graph.outputs.qsize() == 4
     assert [

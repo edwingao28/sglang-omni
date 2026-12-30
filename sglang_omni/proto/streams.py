@@ -142,11 +142,15 @@ def control_type(chunk: TimedChunk | OutputChunk) -> str | None:
         )
 
 
-def is_presentation_chunk(output: OutputChunk) -> bool:
-    """Whether a published output carries reply audio or its terminal marker."""
-    return (output.kind == "data" and output.format in AUDIO_FORMATS) or (
-        control_type(output) == TURN_DONE
-    )
+def is_presentation_chunk(output: OutputChunk, *, interrupted: bool = False) -> bool:
+    """Pace audio and its terminal marker. Drop unsent captions only on interruption."""
+    return (
+        output.kind == "data"
+        and (
+            output.format in AUDIO_FORMATS
+            or (interrupted and output.format == TEXT_DELTA)
+        )
+    ) or control_type(output) == TURN_DONE
 
 
 def edge_event(chunk: TimedChunk) -> str | None:

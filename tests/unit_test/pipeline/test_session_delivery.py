@@ -165,9 +165,12 @@ def test_an_interruption_drops_what_its_turn_still_holds(pacer):
 
     pacer.pause(3, 102.0)
     pacer.offer(audio(0, turn=3), 3300)
+    caption = output(0, 0, {"text": "old"}, "text_delta", modality="text", turn=3)
+    pacer.offer(caption, 20)
     pacer.offer(control("turn.done", turn=3), 10)
-    assert pacer.release(102.0) == []
-    assert pacer.purge(3, presentation_only=True) == 3310
+    pacer.unsent.extend(pacer.release(102.0))
+    assert list(pacer.unsent) == [(caption, 20)]
+    assert pacer.purge(3, presentation_only=True) == 3330
     assert not pacer.items and not pacer.unsent
     assert pacer.paused_turn is None
 
