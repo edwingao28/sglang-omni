@@ -22,6 +22,7 @@ from benchmarks.duplex.fdb.servers import model_server, model_server_command
 from benchmarks.duplex.fdb.setup_assets import setup_aligner_venv, setup_inkling_venv
 from benchmarks.duplex.fdx.contrast_sets import NEGATIVES, ScoreRecord
 from benchmarks.duplex.fdx.items import Item, load_items
+from sglang_omni.speculative.draft_registry import DRAFT_REGISTRY
 from tests.utils.fdx_ci import ITEMS_REPO, ITEMS_REVISION, REPEATS, TAU_S
 
 VERSIONS = ("interrupt", *NEGATIVES, "no_u2")
@@ -139,6 +140,19 @@ def run_cascade_fdx_ci(
             ).name
             for model_id in settings.engine.hf_model_ids
         }
+        for draft in DRAFT_REGISTRY:
+            if (
+                draft.model_path in settings.engine.hf_model_ids
+                and draft.stage == "asr"
+                and draft.is_default_on
+            ):
+                model_revisions[draft.draft_model_path] = Path(
+                    snapshot_download(
+                        draft.draft_model_path,
+                        revision=draft.draft_model_revision,
+                        local_files_only=constants.HF_HUB_OFFLINE,
+                    )
+                ).name
         assert settings.engine.launch_config is not None
         launch_config = REPO_ROOT / settings.engine.launch_config
         model_receipt: dict[str, JsonValue] = dict(

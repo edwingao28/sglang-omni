@@ -4,10 +4,13 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+from huggingface_hub import constants
 
+from benchmarks.duplex.fdb.engines import ENGINES
 from benchmarks.duplex.fdx.contrast_sets import NEGATIVES, ScoreRecord, contrast_summary
 from benchmarks.duplex.fdx.items import Item
 from tests.utils import MetricCheckCollector
@@ -151,6 +154,48 @@ def test_cascade_offline_reads_only_the_staged_snapshot(tmp_path: Path) -> None:
         with pytest.raises(FileNotFoundError, match="unstaged dataset"):
             run_cascade_fdx_ci(tmp_path, "priority", "offline", 8)
     assert download.call_args.kwargs.get("local_files_only") is True
+
+
+def test_cascade_offline_requires_pinned_asr_draft_before_server(
+    tmp_path: Path,
+) -> None:
+    dataset_dir = tmp_path / "dataset"
+    dataset_dir.mkdir()
+    (dataset_dir / "items.jsonl").touch()
+    audio_path = tmp_path / "sample.wav"
+    audio_path.touch()
+    engine = ENGINES["cascade"]
+    settings = SimpleNamespace(engine=engine, model_revision=engine.model_revision)
+
+    def staged_snapshot(repo: str, **kwargs: object) -> str:
+        if kwargs.get("repo_type") == "dataset":
+            return str(dataset_dir)
+        if repo == "wilsonzheng0327/Qwen3-ASR-1.7B-dflash":
+            assert kwargs["revision"] == "d62bd4051e68282e02f93de774036a35f22f1373"
+            assert kwargs["local_files_only"] is True
+            raise FileNotFoundError("pinned ASR draft missing")
+        return str(tmp_path / "model")
+
+    with (
+        patch.object(constants, "HF_HUB_OFFLINE", True),
+        patch(
+            "tests.utils.fdx_cascade_ci.snapshot_download", side_effect=staged_snapshot
+        ),
+        patch(
+            "tests.utils.fdx_cascade_ci.load_items",
+            return_value=[Item(id="sample", u1=audio_path, u2=audio_path, t_ms=500)],
+        ),
+        patch("tests.utils.fdx_cascade_ci.validate_calibration_items"),
+        patch("tests.utils.fdx_cascade_ci.load_settings", return_value=settings),
+        patch("tests.utils.fdx_cascade_ci.setup_aligner_venv"),
+        patch("tests.utils.fdx_cascade_ci.setup_inkling_venv"),
+        patch(
+            "tests.utils.fdx_cascade_ci.model_server",
+            side_effect=AssertionError("server started without pinned ASR draft"),
+        ),
+    ):
+        with pytest.raises(FileNotFoundError, match="pinned ASR draft missing"):
+            run_cascade_fdx_ci(tmp_path, "priority", "offline-draft", 8)
 
 
 def test_cascade_round_checks_completed_attempts_by_item_and_repeat(
