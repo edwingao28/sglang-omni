@@ -13,8 +13,10 @@ from huggingface_hub import constants
 from benchmarks.duplex.fdb.engines import ENGINES
 from benchmarks.duplex.fdx.contrast_sets import NEGATIVES, ScoreRecord, contrast_summary
 from benchmarks.duplex.fdx.items import Item
+from benchmarks.duplex.fdx.scoring import cascade_summary
 from tests.utils import MetricCheckCollector
 from tests.utils.fdx_cascade_ci import (
+    calibration_summary,
     run_cascade_fdx_ci,
     validate_calibration_items,
     validate_calibration_sessions,
@@ -227,3 +229,35 @@ def test_cascade_round_checks_completed_attempts_by_item_and_repeat(
     records[-1]["status"] = "error"
     with pytest.raises(ValueError, match="failed sessions"):
         validate_calibration_sessions([sample], records, warmup)
+
+
+def test_cascade_needs_matched_exposure_and_counts_missing_replies() -> None:
+    """A complete run can have no scorable pairs even with exposure on each side."""
+    records = session_records()[: 2 * len(VERSIONS)]
+    for record in records:
+        record.update(
+            holds=[],
+            outcome="completed",
+            confirmed_latency_s=None,
+            next_response_latency_s=None,
+        )
+    interrupt = records[0]
+    background = next(record for record in records if record["version"] == "background")
+    interrupt["next_response_latency_s"] = 1.25
+    records[len(VERSIONS)].update(outcome="interrupted", confirmed_latency_s=0.25)
+    background["exposed"] = False
+    report = dict(
+        summary=contrast_summary(records, [TAU_S], 0, 0),
+        cascade_diagnostics=cascade_summary(records),
+    )
+    summary = calibration_summary(report)
+    assert summary["exposed"] == len(records) - 1
+    assert summary["contrasts"]["background"]["n"] == 1
+    assert summary["interrupt_next_reply"] == dict(
+        observed=1, without_confirmed_cut=1, missing=1, p50_s=1.25, p95_s=1.25
+    )
+
+    records[len(VERSIONS)]["exposed"] = False
+    report["summary"] = contrast_summary(records, [TAU_S], 0, 0)
+    with pytest.raises(ValueError, match="pairs for background"):
+        calibration_summary(report)

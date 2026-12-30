@@ -370,3 +370,4 @@ jobs:
             ${{ env.OMNI_CI_HOME }}/fdx-cascade/runs/ci-${{ github.run_id }}-${{ github.run_attempt }}/*.jsonl
             ${{ env.OMNI_CI_HOME }}/fdx-cascade/runs/ci-${{ github.run_id }}-${{ github.run_attempt }}/score.md
             ${{ env.OMNI_CI_HOME }}/fdx-cascade/runs/ci-${{ github.run_id }}-${{ github.run_attempt }}/sessions/*/r*/trace.jsonl
+            ${{ env.OMNI_CI_HOME }}/fdx-cascade/runs/ci-${{ github.run_id }}-${{ github.run_attempt }}/sessions/*/r*/result.json

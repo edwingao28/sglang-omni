@@ -13,6 +13,7 @@ from collections import Counter
 from pathlib import Path
 from unittest.mock import patch
 
+import numpy as np
 from huggingface_hub import constants, snapshot_download
 from pydantic import JsonValue
 
@@ -24,7 +25,7 @@ from benchmarks.duplex.fdb.servers import (
     model_server_command,
 )
 from benchmarks.duplex.fdb.setup_assets import setup_aligner_venv, setup_inkling_venv
-from benchmarks.duplex.fdx.contrast_sets import NEGATIVES, ScoreRecord
+from benchmarks.duplex.fdx.contrast_sets import NEGATIVES, TAU_KEY_PREFIX, ScoreRecord
 from benchmarks.duplex.fdx.items import Item, load_items
 from sglang_omni.speculative.draft_registry import DRAFT_REGISTRY
 from tests.utils.fdx_ci import ITEMS_REPO, ITEMS_REVISION, REPEATS, TAU_S
@@ -69,6 +70,62 @@ def validate_calibration_sessions(
         raise ValueError("Cascade FDX has failed sessions; inspect results.jsonl")
     else:
         pass
+
+
+def calibration_summary(report: ScoreRecord) -> ScoreRecord:
+    """Report acoustic stops, confirmed cuts and next replies on exposed trials."""
+    metrics = report["summary"]["metrics"][f"{TAU_KEY_PREFIX}{TAU_S:g}"]
+    for negative in NEGATIVES:
+        if not metrics["contrasts"][negative]["n"]:
+            raise ValueError(f"No exposed interruption pairs for {negative}")
+        else:
+            pass
+    if not metrics["no_u2_stop_rate"]["n"]:
+        raise ValueError("No exposed silence controls")
+    else:
+        pass
+
+    diagnostics = report["cascade_diagnostics"]
+    versions = diagnostics["per_version"]
+    observed_replies = [
+        record
+        for record in diagnostics["versions"]
+        if record["version"] == "interrupt"
+        and record["exposed"]
+        and record["next_response_latency_s"] is not None
+    ]
+    reply_latencies_s = [
+        record["next_response_latency_s"] for record in observed_replies
+    ]
+    return dict(
+        exposed=diagnostics["overall"]["exposed"],
+        contrasts=metrics["contrasts"],
+        protocol_interruptions={
+            version: dict(
+                confirmed=values["confirmed_interruptions"],
+                exposed=values["exposed"],
+                censored=values["outcomes"].get("censored", 0),
+            )
+            for version, values in versions.items()
+        },
+        interrupt_next_reply=dict(
+            observed=len(observed_replies),
+            without_confirmed_cut=sum(
+                record["confirmed_latency_s"] is None for record in observed_replies
+            ),
+            missing=versions["interrupt"]["exposed"] - len(observed_replies),
+            p50_s=(
+                float(np.percentile(reply_latencies_s, 50))
+                if reply_latencies_s
+                else None
+            ),
+            p95_s=(
+                float(np.percentile(reply_latencies_s, 95))
+                if reply_latencies_s
+                else None
+            ),
+        ),
+    )
 
 
 def run_cascade_fdx_ci(
@@ -173,6 +230,7 @@ def run_cascade_fdx_ci(
         )
         model_receipt_path = receipt_dir / "models.json"
         model_receipt_path.write_text(json.dumps(model_receipt, indent=2) + "\n")
+        settings.apply_job_isolation()
         setup_aligner_venv(settings)
         setup_inkling_venv(settings)
         fdx = [sys.executable, "-m", "benchmarks.duplex.fdx"]
