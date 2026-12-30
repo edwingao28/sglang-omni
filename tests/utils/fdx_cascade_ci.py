@@ -166,6 +166,8 @@ def run_cascade_fdx_ci(
                     str(REPEATS),
                     "--warmup",
                     "1",
+                    "--warmup-timeout-s",
+                    "180",
                     "--concurrency",
                     str(concurrency),
                     "--output",

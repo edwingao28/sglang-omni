@@ -1101,3 +1101,39 @@ def test_items_linked_from_a_hub_cache_find_their_audio(
     )
     args.func(args)
     assert [loaded[0].u1, loaded[0].u2] == [item.u1.resolve(), item.u2.resolve()]
+
+
+def test_cold_warmup_never_extends_the_scored_session_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write_items(tmp_path / "items.jsonl", [tone_item(tmp_path, t_ms=300)])
+    timeouts: list[float] = []
+
+    async def observe(
+        items: list[Item], endpoint: EndpointSettings, *_: object
+    ) -> list[SessionResult]:
+        timeouts.append(endpoint.timeout_s)
+        return []
+
+    monkeypatch.setattr(cli, "run_items", observe)
+    args = cli.build_parser().parse_args(
+        [
+            "run",
+            "--items",
+            str(tmp_path / "items.jsonl"),
+            "-e",
+            "ws://unused",
+            "-p",
+            "minicpmo",
+            "-o",
+            str(tmp_path / "run"),
+            "--timeout-s",
+            "30",
+            "--warmup",
+            "1",
+            "--warmup-timeout-s",
+            "180",
+        ]
+    )
+    args.func(args)
+    assert timeouts == [180, 30]
