@@ -97,7 +97,8 @@ function createApp(sessionOptions, capabilities = null, pageConfig = {}, search 
         this.audioWorklet = { addModule: async () => {} };
         this.destination = {};
       }
-      async resume() {}
+      async resume() { this.state = "running"; }
+      async suspend() { this.state = "suspended"; }
       async close() {}
       createAnalyser() { return {}; }
     },
@@ -575,6 +576,57 @@ test("the camera button shows only while a call's grant has image input, and the
   assert.equal(app.run("camera.active"), false);
   await socket.close();
   assert.deepEqual(cameraState(), [false, true, true, "false", true, false]);
+});
+
+test("pause freezes input, camera and media time; resume keeps the call and stop stays available", async () => {
+  const app = createApp({ instructions: "", outputModalities: ["audio"], extension: {}, turnDetection: null });
+  app.run(`
+    let stoppedTracks = 0;
+    navigator.mediaDevices.getUserMedia = async () => ({ getTracks: () => [{ stop() { stoppedTracks++; } }] });
+    settings.refreshDevices = async () => {};
+    AudioContext.prototype.createMediaStreamSource = () => ({ connect() { return this; } });
+    AudioContext.prototype.createGain = () => ({ gain: {}, connect() { return this; } });
+  `);
+  const { socket } = await firstSessionUpdate(app);
+  socket.receive({ type: "session.updated", session: { sglang: { granted: {
+    interaction: "turn_based", input_audio_format: { rate: 16000 },
+    output_audio_format: { rate: 24000 }, input_modalities: ["audio", "image"],
+    input_image_format: { types: ["image/jpeg"], max_bytes: 524288 },
+  } } } });
+  await app.settled();
+  await new Promise(setImmediate);
+  assert.equal(app.run("Boolean(captureStream)"), true);
+  await app.run("startCamera()");
+  app.run("session.handle({ type: 'response.created', response: { id: 'reply' } }); session.queued('reply', 1000);");
+  const before = app.run("mediaNow()");
+  await app.run("pauseCall()");
+  assert.equal(app.run("callPaused"), true);
+  assert.equal(app.run("captureStream"), null);
+  assert.equal(app.run("camera.active"), false);
+  assert.equal(app.run("playbackContext.state"), "suspended");
+  assert.equal(app.run("stoppedTracks"), 1);
+  const inputCount = socket.sent.length;
+  app.run("feedInput(new Int16Array(1280))");
+  assert.equal(socket.sent.length, inputCount);
+  app.clock.ms += 5000;
+  assert.equal(app.run("mediaNow()"), before);
+  app.run("tick()");
+  assert.equal(app.run("ui.interruptBtn.disabled"), false);
+  app.run("interrupt()");
+  assert.equal(app.posted.some((message) => message.type === "cancel" && message.responseId === "reply"), true);
+  await app.run("resumeCall()");
+  await new Promise(setImmediate);
+  assert.equal(app.run("callPaused"), false);
+  assert.equal(app.run("playbackContext.state"), "running");
+  assert.equal(app.run("Boolean(captureStream)"), true);
+  assert.equal(app.run("camera.active"), true);
+  assert.equal(app.run("mediaNow()"), before);
+  await app.run("pauseCall()");
+  app.run("session.queuePacket(new Int16Array(session.packetSamples))");
+  const sentBeforeClose = socket.sent.length;
+  await socket.close();
+  assert.equal(app.run("callPaused"), false);
+  assert.equal(socket.sent.length, sentBeforeClose);
 });
 
 test("a new utterance clears the card even before the next reply and late playback cannot restore it", () => {

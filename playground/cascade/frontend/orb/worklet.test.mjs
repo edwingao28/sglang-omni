@@ -72,3 +72,22 @@ test("a flushed short reply drains without being counted as an underrun", () => 
   block(processor);
   assert.equal(posted.some((message) => message.type === "underrun"), false);
 });
+
+test("call pause keeps unread samples and stop discards them before resume", () => {
+  const { Processor } = loadProcessor();
+  const processor = new Processor({ processorOptions: { initialSamples: 1 } });
+  push(processor, "reply", [1, 2, 3, 4]);
+  assert.deepEqual([...block(processor, 2)], [1, 2]);
+  processor.port.onmessage({ data: { type: "call-pause" } });
+  assert.deepEqual([...block(processor, 2)], [0, 0]);
+  assert.equal(processor.playingSamples, 2);
+  assert.equal(processor.queuedSamples, 2);
+  processor.port.onmessage({ data: { type: "call-resume" } });
+  assert.deepEqual([...block(processor, 2)], [3, 4]);
+
+  push(processor, "later", [5, 6]);
+  processor.port.onmessage({ data: { type: "call-pause" } });
+  processor.port.onmessage({ data: { type: "cancel", responseId: "later" } });
+  processor.port.onmessage({ data: { type: "call-resume" } });
+  assert.deepEqual([...block(processor, 2)], [0, 0]);
+});

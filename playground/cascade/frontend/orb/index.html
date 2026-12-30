@@ -129,6 +129,7 @@
     .dock { display: flex; align-items: center; gap: 16px; }
     .dock-btn { width: 52px; height: 52px; display: grid; place-items: center; border: 0; border-radius: 50%; background: var(--btn); color: var(--text); cursor: pointer; transition: background 150ms, transform 150ms, opacity 150ms; touch-action: manipulation; }
     .dock-btn svg { width: 20px; height: 20px; }
+    .dock-btn.pause { font-size: 1.3rem; }
     .dock-btn:hover:not(:disabled) { background: var(--btn-hover); }
     .dock-btn:active:not(:disabled) { transform: scale(.94); }
     .dock-btn:disabled { opacity: .3; cursor: not-allowed; }
@@ -201,7 +202,7 @@
     @media (max-width: 480px) {
       .topbar { padding-left: 16px; padding-right: 12px; }
       .brand span:not(.brand-name) { display: none; }
-      .dock { gap: 12px; }
+      .dock { gap: clamp(5px, 2vw, 12px); }
       .self-view { width: 84px; right: 12px; border-radius: 12px; }
     }
   </style>
@@ -258,6 +259,7 @@
         <svg id="micOn" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>
         <svg id="micOff" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" hidden><path d="M15 10V6a3 3 0 0 0-5.7-1.3M9 9v2a3 3 0 0 0 5 2.2M5 11a7 7 0 0 0 11.6 5.3M19 11a7 7 0 0 1-.5 2.6M12 18v3M3 3l18 18"/></svg>
       </button>
+      <button id="pauseBtn" class="dock-btn pause" type="button" aria-pressed="false" title="Pause call" aria-label="Pause call" disabled>Ⅱ</button>
       <button id="interruptBtn" class="dock-btn" type="button" title="Stop the current answer" aria-label="Stop the current answer" disabled>
         <svg viewBox="0 0 24 24" fill="currentColor"><rect x="7" y="7" width="10" height="10" rx="2"/></svg>
       </button>
