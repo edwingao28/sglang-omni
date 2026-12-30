@@ -11,7 +11,9 @@ export function voiceToolOptions(options, capabilities) {
   if (!capabilities?.supports_client_tool_user_text) return {};
   const instructions = "For public facts, call public_lookup with {} before speaking. For a follow-up, call it again. Say the short summary returned by the tool exactly, including errors. Do not claim file or computer access.";
   return {
-    tools: [PUBLIC_LOOKUP_TOOL],
+    tools: [capabilities.supports_client_tool_speech
+      ? { ...PUBLIC_LOOKUP_TOOL, sglang: { ...PUBLIC_LOOKUP_TOOL.sglang, speak_summary: true } }
+      : PUBLIC_LOOKUP_TOOL],
     instructions: [options.instructions, instructions].filter(Boolean).join("\n"),
   };
 }

@@ -719,6 +719,11 @@ class ComponentGraphConfig(BaseModel):
                             for t in tools
                             if t.get("sglang", {}).get("include_user_text") is True
                         ],
+                        "client_tools_with_spoken_summary": [
+                            tool["name"]
+                            for tool in tools
+                            if tool.get("sglang", {}).get("speak_summary") is True
+                        ],
                     },
                 )
             )

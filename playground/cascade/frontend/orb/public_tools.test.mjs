@@ -78,6 +78,11 @@ test("voice lookups use only the attached final question and stay in their call"
   assert.equal(otherRequests[0].context, null);
   assert.deepEqual(voiceToolOptions({}, { supports_client_tool_user_text: true }).tools[0].sglang,
     { include_user_text: true });
+  const speech = voiceToolOptions({}, {
+    supports_client_tool_user_text: true,
+    supports_client_tool_speech: true,
+  });
+  assert.equal(speech.tools[0].sglang.speak_summary, true);
 });
 
 test("closing a voice session drops its pending lookup result", async () => {

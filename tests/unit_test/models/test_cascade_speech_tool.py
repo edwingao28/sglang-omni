@@ -156,8 +156,58 @@ async def test_client_lookup_uses_current_final_question_and_ignores_stale_resul
 
 
 @pytest.mark.asyncio
-async def test_stopped_client_lookup_does_not_prompt_a_spoken_follow_up():
-    dialog = speech_dialog(client_tool_names=("public_lookup",))
+async def test_lookup_can_speak_the_client_summary_without_rewriting_it() -> None:
+    """A second model turn used to paraphrase a lookup instead of reading the result."""
+    settings = (
+        speech_profile()
+        .component_graph()
+        .apply_session(
+            {
+                "client_tools": [
+                    {
+                        "type": "function",
+                        "name": "public_lookup",
+                        "sglang": {"include_user_text": True, "speak_summary": True},
+                    }
+                ]
+            }
+        )
+    )
+    dialog = build(settings.node("dialog").component.model_dump())
+    outputs = await drain(
+        dialog,
+        [
+            transcript_chunk("What is fifteen percent of eighty?", True),
+            tool_call_chunk(
+                [ToolCall(id="lookup", name="public_lookup", arguments={})], 1
+            ),
+        ],
+    )
+    [call] = [output for output in outputs if control_type(output) == CLIENT_CALL]
+    summary = "The result is 12."
+    answer = {"status": "ok", "summary": summary}
+    result = control_chunk(
+        CLIENT_RESULT, call_id=call.payload["call_id"], output=json.dumps(answer)
+    )
+    follow_up = await drain(dialog, [result])
+    assert spoken(follow_up) == [summary]
+    assert not prompts(follow_up)
+    assert turn_events(follow_up) == [(TURN_QUEUED, 2), (TURN_STARTED, 2)]
+    assert await drain(dialog, [result, control_chunk(TURN_DONE, turn=2)]) == []
+    [history] = prompts(await drain(dialog, [transcript_chunk("And half?", True)]))
+    assert answers(history)[call.payload["call_id"]] == answer
+    assert COMPLETED in answers(history).values()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("speak_summary", [False, True])
+async def test_stopped_client_lookup_does_not_prompt_a_spoken_follow_up(
+    speak_summary: bool,
+) -> None:
+    dialog = speech_dialog(
+        client_tool_names=("public_lookup",),
+        client_tools_with_spoken_summary=("public_lookup",) if speak_summary else (),
+    )
     outputs = await drain(
         dialog,
         [
@@ -174,7 +224,8 @@ async def test_stopped_client_lookup_does_not_prompt_a_spoken_follow_up():
         call_id=call.payload["call_id"],
         output=json.dumps({"status": "interrupted", "summary": "Lookup interrupted."}),
     )
-    assert prompts(await drain(dialog, [result])) == []
+    outputs = await drain(dialog, [result])
+    assert not prompts(outputs) and not spoken(outputs)
     next_turn = await drain(dialog, [transcript_chunk("New question", True)])
     assert len(prompts(next_turn)) == 1
 

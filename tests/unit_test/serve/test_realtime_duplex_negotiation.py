@@ -68,6 +68,7 @@ def test_cascade_client_functions_are_scoped_and_frozen():
     config, granted = negotiation.negotiate({}, "CREATED", {"tools": [tool]})
     assert granted["supports_client_tools"] is True
     assert granted["supports_client_tool_user_text"] is True
+    assert granted["supports_client_tool_speech"] is True
     with pytest.raises(ProtocolError) as frozen:
         negotiation.negotiate(config, "OPEN", {"tools": []})
     assert frozen.value.code == "invalid_state"

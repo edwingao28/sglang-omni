@@ -332,6 +332,7 @@ class DialogConfig(ComponentConfig):
     speech_tool: str | None = None
     client_tool_names: tuple[str, ...] = ()
     client_tools_with_text: tuple[str, ...] = ()
+    client_tools_with_spoken_summary: tuple[str, ...] = ()
     fit_history: bool = False
     max_inferences_per_utterance: int = Field(default=4, gt=0)
 
@@ -429,9 +430,9 @@ class Dialog(StreamComponent):
         # The latest turn the client was told about; a prompt after a speech stays unannounced until the model speaks.
         self.announced_turn = 0
         self.should_follow_up = False
-        self.client_calls: dict[str, int] = {}
+        self.client_calls: dict[str, tuple[int, bool]] = {}
         self.client_called_turns: set[int] = set()
-        self.client_result_turn: int | None = None
+        self.client_summary: str | None = None
         self.inference_count = 0
         # Reads the text of the call the model is writing; None between calls.
         self.text_reader: SpokenTextReader | None = None
@@ -481,7 +482,7 @@ class Dialog(StreamComponent):
             self.should_follow_up = previous.should_follow_up
             self.client_calls = previous.client_calls
             self.client_called_turns = previous.client_called_turns
-            self.client_result_turn = previous.client_result_turn
+            self.client_summary = previous.client_summary
             self.inference_count = previous.inference_count
             self.text_reader = previous.text_reader
             self.has_new_instructions = (
@@ -871,7 +872,10 @@ class Dialog(StreamComponent):
             return False
         else:
             pass
-        self.client_calls[call.id] = self.reply_turn
+        self.client_calls[call.id] = (
+            self.reply_turn,
+            call.name in self.config.client_tools_with_spoken_summary,
+        )
         self.client_called_turns.add(self.reply_turn)
         self.messages.append(tool_message(call.id, {"status": "pending"}))
         if self.config.fit_history:
@@ -911,11 +915,11 @@ class Dialog(StreamComponent):
         return True
 
     def record_client_result(self, call_id: str, output: str) -> None:
-        turn = self.client_calls.pop(call_id, None)
-        if turn is None:
+        pending = self.client_calls.pop(call_id, None)
+        if pending is None:
             return
         else:
-            pass
+            turn, speak_summary = pending
         index = next(
             (
                 i
@@ -943,6 +947,7 @@ class Dialog(StreamComponent):
                     call_id,
                     {"status": "failed", "error": "client result exceeds context"},
                 )
+                content = self.messages[index].content
                 fit = self.fit_next_history("")
             else:
                 pass
@@ -957,11 +962,15 @@ class Dialog(StreamComponent):
                 result = json.loads(content)
             except (ValueError, TypeError, RecursionError):
                 result = None
-            if not (isinstance(result, dict) and result.get("status") == "interrupted"):
-                self.client_result_turn = turn
-                self.should_follow_up = True
-            else:
+            if isinstance(result, dict) and result.get("status") == "interrupted":
                 self.should_follow_up = False
+            else:
+                summary = result.get("summary") if isinstance(result, dict) else None
+                if speak_summary and isinstance(summary, str) and summary.strip():
+                    self.client_summary = summary
+                else:
+                    pass
+                self.should_follow_up = True
         else:
             pass
 
@@ -1155,29 +1164,42 @@ class Dialog(StreamComponent):
             self.emit(control_chunk(REPLY_RETIRED, turn=self.reply_turn))
 
     def follow_up(self) -> None:
-        """Prompt the model again after a call was refused or its speech failed, with no turn announced, since the utterance has no spoken answer yet."""
+        """Continue an unanswered turn with the requested client summary or another model call."""
         assert self.emit is not None
         self.should_follow_up = False
-        if self.inference_count >= self.config.max_inferences_per_utterance:
+        if (
+            self.client_summary is None
+            and self.inference_count >= self.config.max_inferences_per_utterance
+        ):
             logger.warning(
                 f"the model was prompted {self.inference_count} times for one utterance; not prompting it again"
             )
         else:
             self.turns += 1
-            self.inference_count += 1
             self.text_reader = None
             self.reply = []
             self.reply_turn = self.turns
             self.progress = []
-            self.emit(
-                messages_chunk(
-                    prompt_messages(self.messages),
-                    self.reply_turn,
-                    self.language,
-                    SPEECH_TOOL_CHOICE,
-                    self.reply_origin_group_id,
+            if self.client_summary is not None:
+                assert self.config.speech_tool is not None
+                speech = ToolCall(
+                    id="call_" + uuid4().hex,
+                    name=self.config.speech_tool,
+                    arguments={"text": self.client_summary},
                 )
-            )
+                self.client_summary = None
+                self.start_speech([speech], is_truncated=False)
+            else:
+                self.inference_count += 1
+                self.emit(
+                    messages_chunk(
+                        prompt_messages(self.messages),
+                        self.reply_turn,
+                        self.language,
+                        SPEECH_TOOL_CHOICE,
+                        self.reply_origin_group_id,
+                    )
+                )
 
     def interrupt_reply(self) -> None:
         """End the open reply; the history keeps none of it until the graph reports the audio it delivered or a truncate says what was heard. A reply without text, such as one interrupted as it opens, keeps nothing whatever was delivered, so the reply before it stays the one a later report cuts. With a speech tool only spoken text counts: the model's other text and a prompt that has not led to speech leave nothing, and the client hears of no turn it was not told about."""
@@ -1563,7 +1585,7 @@ class Dialog(StreamComponent):
         self.reply = []
         self.reply_style_starts = []
         self.reply_turn = turn
-        self.client_result_turn = None
+        self.client_summary = None
         self.client_called_turns.clear()
         self.reply_origin_group_id = origin_group_id
         self.announced_turn = turn

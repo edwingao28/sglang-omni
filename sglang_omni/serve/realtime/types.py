@@ -259,6 +259,7 @@ class Capabilities:
             granted["supports_client_tools"] = True
             if self.reserved_tool_names:
                 granted["supports_client_tool_user_text"] = True
+                granted["supports_client_tool_speech"] = True
             else:
                 pass
         else:
