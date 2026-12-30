@@ -32,6 +32,8 @@ from sglang_omni.models.streaming_cascade.generators import (
 )
 from sglang_omni.proto.session import TimedChunk
 from sglang_omni.proto.streams import (
+    CLIENT_CALL,
+    CLIENT_RESULT,
     EARLY_TRANSCRIPT_WITHDRAWN,
     INTERRUPT,
     MESSAGES,
@@ -122,6 +124,35 @@ def progress_of(
         )
         for text_end, audio_ms in points
     ]
+
+
+@pytest.mark.asyncio
+async def test_client_lookup_uses_current_final_question_and_ignores_stale_result():
+    dialog = speech_dialog(
+        client_tool_names=("public_lookup",),
+        client_tools_with_text=("public_lookup",),
+    )
+    outputs = await drain(
+        dialog,
+        [
+            transcript_chunk("What is 6 times 7?", True),
+            tool_call_chunk(
+                [ToolCall(id="model-id", name="public_lookup", arguments={})], 1
+            ),
+        ],
+    )
+    [call] = [output for output in outputs if control_type(output) == CLIENT_CALL]
+    assert call.payload["user_text"] == "What is 6 times 7?"
+    assert call.payload["call_id"] != "model-id"
+    assert call.payload["arguments"] == "{}"
+    result = control_chunk(CLIENT_RESULT, call_id=call.payload["call_id"], output="42")
+    follow_up = await drain(dialog, [result])
+    assert prompts(follow_up)[0][-1].content == "42"
+    assert not [output for output in follow_up if control_type(output) == CLIENT_CALL]
+    assert await drain(dialog, [result]) == []
+
+    await drain(dialog, [transcript_chunk("Now a new question", True)])
+    assert await drain(dialog, [result]) == []
 
 
 @pytest.mark.asyncio
@@ -1156,6 +1187,30 @@ def test_the_profile_speaks_only_through_the_tool():
     assert settings.node("tts").edges()["dialog"] == {TOOL_CALL}
     assert TEXT_DELTA in settings.node("aligner").edges()["tts"]
     assert "llm" not in settings.publish
+
+
+def test_client_lookup_is_offered_only_on_a_result_routed_speech_profile():
+    settings = speech_profile().component_graph()
+    assert settings.client_tool_nodes() is not None
+    assert settings.ports(200).reserved_tool_names == ("tts_start",)
+    updated = settings.apply_session(
+        {
+            "client_tools": [
+                {
+                    "type": "function",
+                    "name": "public_lookup",
+                    "sglang": {"include_user_text": True},
+                    "parameters": {"type": "object", "properties": {}},
+                }
+            ]
+        }
+    )
+    assert updated.node("dialog").component.client_tool_names == ("public_lookup",)
+    assert updated.node("dialog").component.client_tools_with_text == ("public_lookup",)
+    assert [tool.name for tool in updated.node("llm").component.tools] == [
+        "tts_start",
+        "public_lookup",
+    ]
 
 
 INTERRUPT_EDGE = {"kind": "control", "source": "dialog", "event": INTERRUPT}

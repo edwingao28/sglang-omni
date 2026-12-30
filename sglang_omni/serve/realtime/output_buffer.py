@@ -51,7 +51,11 @@ def envelope_size_bytes(envelope: Envelope) -> int:
     ):
         return len(event.text.encode()) + ENVELOPE_BYTES
     elif isinstance(event, FunctionCallFinished):
-        return len(event.arguments.encode()) + ENVELOPE_BYTES
+        return (
+            len(event.arguments.encode())
+            + len((event.user_text or "").encode())
+            + ENVELOPE_BYTES
+        )
     elif isinstance(event, PluginChunk) and isinstance(event.payload, bytes):
         return math.ceil(len(event.payload) / 3) * 4 + ENVELOPE_BYTES
     elif isinstance(event, PluginChunk):

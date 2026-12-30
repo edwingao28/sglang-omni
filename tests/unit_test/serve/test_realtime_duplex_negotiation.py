@@ -7,13 +7,26 @@ from dataclasses import asdict, replace
 
 import pytest
 
+from sglang_omni.proto.session import OutputChunk, SessionIdentity
+from sglang_omni.proto.streams import (
+    CLIENT_CALL,
+    CLIENT_RESULT,
+    CONTROL,
+    PCM16,
+    SESSION_CONTROL,
+    AudioPort,
+    SessionPorts,
+)
 from sglang_omni.serve.realtime.negotiation import SessionNegotiation
+from sglang_omni.serve.realtime.output import FunctionCallFinished
+from sglang_omni.serve.realtime.projection import project_output
 from sglang_omni.serve.realtime.schema import (
     CLIENT_EVENT,
     JsonObject,
     JsonValue,
     SessionConfiguration,
 )
+from sglang_omni.serve.realtime.session_bridge import SessionBridge
 from sglang_omni.serve.realtime.types import Capabilities, ProtocolError, RuntimeLimits
 from tests.unit_test.serve.test_realtime_reference_audio import wav_reference
 
@@ -41,6 +54,82 @@ DELEGATE_TOOL: JsonObject = {
         "required": ["task"],
     },
 }
+
+
+def test_cascade_client_functions_are_scoped_and_frozen():
+    negotiation = build_negotiation(
+        Capabilities(accepts_client_tools=True, reserved_tool_names=("tts_start",))
+    )
+    tool = {
+        "type": "function",
+        "name": "public_lookup",
+        "sglang": {"include_user_text": True},
+    }
+    config, granted = negotiation.negotiate({}, "CREATED", {"tools": [tool]})
+    assert granted["supports_client_tools"] is True
+    assert granted["supports_client_tool_user_text"] is True
+    with pytest.raises(ProtocolError) as frozen:
+        negotiation.negotiate(config, "OPEN", {"tools": []})
+    assert frozen.value.code == "invalid_state"
+    for tools in ([tool, tool], [{**tool, "name": "tts_start"}]):
+        with pytest.raises(ProtocolError) as invalid:
+            negotiation.negotiate({}, "CREATED", {"tools": tools})
+        assert invalid.value.code == "invalid_request"
+
+
+@pytest.mark.asyncio
+async def test_client_function_result_cannot_cross_sessions_or_repeat():
+    class Client:
+        def __init__(self):
+            self.chunks = []
+
+        async def append_session(self, identity, chunk):
+            self.chunks.append((identity, chunk))
+
+    ports = SessionPorts(
+        input=(AudioPort(PCM16, 16000),),
+        output=None,
+        unit_ms=20,
+        reserved_tool_names=("tts_start",),
+    )
+    clients = [Client(), Client()]
+    bridges = [SessionBridge(client, ports) for client in clients]
+    for i, bridge in enumerate(bridges):
+        bridge.session_identity = SessionIdentity(f"session-{i}")
+        bridge.params = {"client_tools": [{"name": "public_lookup"}]}
+        bridge.start_response(1)
+    output = OutputChunk(
+        SessionIdentity("session-0"),
+        0,
+        0,
+        CONTROL,
+        0,
+        0,
+        {
+            "type": CLIENT_CALL,
+            "call_id": "call-a",
+            "name": "public_lookup",
+            "arguments": "{}",
+            "user_text": "6 times 7",
+        },
+        format=SESSION_CONTROL,
+        turn=1,
+    )
+    [call] = bridges[0].on_client_call(output)
+    assert isinstance(call, FunctionCallFinished)
+    assert call.user_text == "6 times 7"
+    assert project_output(call)["sglang"] == {"user_text": "6 times 7"}
+    with pytest.raises(ProtocolError, match="no pending call"):
+        await bridges[1].answer_call("call-a", "wrong")
+    await bridges[0].answer_call("call-a", "42")
+    assert bridges[0].on_client_call(output) == []
+    assert clients[0].chunks[0][1].payload == {
+        "type": CLIENT_RESULT,
+        "call_id": "call-a",
+        "output": "42",
+    }
+    with pytest.raises(ProtocolError, match="no pending call"):
+        await bridges[0].answer_call("call-a", "again")
 
 
 def build_negotiation(

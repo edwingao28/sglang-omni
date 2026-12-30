@@ -127,6 +127,7 @@ class Capabilities:
     # The functions the session asks the client to run, which the client may declare as tools.
     function_names: tuple[str, ...] = ()
     accepts_client_tools: bool = False
+    reserved_tool_names: tuple[str, ...] = ()
     supports_reference_audio: bool = False
     # Note (Junnan Li): The fields of session.sglang.avatar the deployment's nodes render by.
     avatar_settings: tuple[AvatarSetting, ...] = ()
@@ -254,6 +255,14 @@ class Capabilities:
             supports_sampling_updates=self.supports_sampling_updates,
             skips_screen_blocks=self.skips_screen_blocks,
         )
+        if self.accepts_client_tools:
+            granted["supports_client_tools"] = True
+            if self.reserved_tool_names:
+                granted["supports_client_tool_user_text"] = True
+            else:
+                pass
+        else:
+            pass
 
         if self.supports_natural_finish:
             granted["supports_natural_finish"] = True

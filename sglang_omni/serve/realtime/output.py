@@ -91,6 +91,7 @@ class FunctionCallFinished(ResponseEvent):
     call_id: str
     name: str
     arguments: str
+    user_text: str | None = None
 
 
 @dataclass(frozen=True)
