@@ -257,6 +257,7 @@ class SessionExtension(TypedDict, total=False):
 
 class FunctionToolExtension(TypedDict, total=False):
     include_user_text: Annotated[bool, Field(strict=True)]
+    speak_summary: Annotated[bool, Field(strict=True)]
 
 
 class FunctionTool(TypedDict, total=False):
@@ -304,6 +305,7 @@ class GrantedCapabilities(TypedDict, total=False):
     supports_truncate: bool
     supports_client_tools: bool
     supports_client_tool_user_text: bool
+    supports_client_tool_speech: bool
     supports_cancel: bool
     supports_resume: bool
     supports_natural_finish: bool
